@@ -10,7 +10,7 @@
 
 - **Approach chosen** — Reject invalid CSV headers during upload. A malformed later record fails the step reading it. Store its error, fail the job, and skip later pending steps in one transaction. Retry an interrupted step once from its saved input under the original ID. Persist its attempt count at claim time so a second interruption takes the same terminal failure path.
 - **Why** — Validation reads the saved CSV and leaves its bytes intact. Conversion writes only to an attempt-specific file. Repeating either step costs processing time but requires no proof that abandoned output was complete. The single active worker's process lock releases on exit, so a slow step keeps its claim.
-- **Partial progress** — Publish only the result referenced by the transaction that completed the job and step. An interrupted attempt's JSON may remain on disk. The [crash tests](tests/test_jobs.py) exercise death immediately after claim and immediately before the completion transaction. Webhook failure and retry behavior remain open.
+- **Partial progress** — A step's first claim saves its input from the upload or the previous step's completed output. A retry reads the interrupted step's own input reference. A synced attempt file becomes downloadable when the same transaction records the step output and publishes the job result. An interrupted attempt's JSON may remain on disk. The [crash tests](tests/test_jobs.py) cover death after validation hands off to conversion and after conversion writes its output. Webhook failure and retry behavior remain open.
 
 ## 3. File Cleanup Strategy
 
@@ -21,7 +21,7 @@
 
 ## 4. Progress Tracking
 
-- **Approach chosen** — Report the state, attempts, and error of each step in submission order. Derive the current index from the running step in the same database snapshot. Completing validation and starting conversion in one transaction gives polling clients a consistent handoff. Within-step percentages remain open.
+- **Approach chosen** — Report the state, attempts, and error of each step in submission order. Derive the current index from the running step in the same database snapshot. SQLite stores the latest attempt's start time and the time its success or terminal failure was recorded. A retry refreshes the start time. Within-step percentages remain open.
 - **Granularity** — Open. How often is progress recorded and made visible to clients?
 - **Trade-offs** — Open. What reporting overhead is acceptable for that level of visibility?
 

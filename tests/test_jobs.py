@@ -151,6 +151,10 @@ def test_disk_full_during_conversion(service, monkeypatch):
     status = service.client.get(url).raise_for_status().json()
     assert status["state"] == status["step"]["state"] == "FAILED"
     assert "No space left on device" in status["step"]["error"]
+    failed, = stored_steps(service.data, job_id)
+    assert failed["input_file"] == f"{job_id}.csv"
+    assert failed["output_file"] is None
+    assert failed["started_at"] <= failed["finished_at"]
     assert status["result_url"] is None
     assert service.client.get(f"{url}/result").status_code == 409
 
@@ -232,6 +236,93 @@ def step_status(definition, state, attempts, error=None):
     return {**definition, "state": state, "attempts": attempts, "error": error}
 
 
+def stored_steps(data, job_id):
+    with closing(sqlite3.connect(data / "jobs.sqlite3")) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute("SELECT * FROM steps WHERE job_id = ? ORDER BY position", (job_id,))
+        return [dict(row) for row in rows]
+
+
+@pytest.mark.parametrize("point", ["after-write", "after-claim"],
+                         ids=["after-conversion-write", "after-validation-handoff"])
+def test_chain_recovers_at_conversion_boundary(service, point):
+    url = submit(service.client, pipeline=CHAIN)
+    job_id = url.rsplit("/", 1)[1]
+    upload_path = f"{job_id}.csv"
+    worker = service.worker(point)
+    service.wait_stopped(worker)
+    first_validation, first_conversion = stored_steps(service.data, job_id)
+    assert first_validation["input_file"] == first_validation["output_file"] == upload_path
+    assert first_validation["started_at"] <= first_validation["finished_at"] == first_conversion["started_at"]
+    assert (first_validation["state"], first_validation["attempts"]) == ("COMPLETED", 1)
+    assert (first_validation["validated_type"], first_validation["validated_bytes"]) == ("csv", len(CSV_A))
+    attempt_one = service.data / f"{job_id}.attempt-1.json"
+    assert attempt_one.exists() == (point == "after-write")
+
+    def assert_running_conversion(attempt):
+        status = service.client.get(url).raise_for_status().json()
+        assert (status["id"], status["state"], status["current_step_index"]) == (job_id, "PROCESSING", 1)
+        assert status["steps"] == [step_status(VALIDATE, "COMPLETED", 1), step_status(CONVERT, "RUNNING", attempt)]
+        assert status["result_url"] is None
+        assert service.client.get(f"{url}/result").status_code == 409
+        validation, conversion = stored_steps(service.data, job_id)
+        assert validation == first_validation
+        assert (conversion["state"], conversion["attempts"]) == ("RUNNING", attempt)
+        assert conversion["input_file"] == upload_path
+        assert conversion["started_at"] >= first_conversion["started_at"]
+        assert conversion["output_file"] is None and conversion["finished_at"] is None
+        with closing(sqlite3.connect(service.data / "jobs.sqlite3")) as db:
+            assert db.execute("SELECT result_file FROM jobs WHERE id = ?", (job_id,)).fetchone() == (None,)
+
+    assert_running_conversion(1)
+    worker.kill()
+    worker.wait(timeout=10)
+    replacement = service.worker("after-claim")
+    service.wait_stopped(replacement)
+    assert_running_conversion(2)
+    replacement.send_signal(signal.SIGCONT)
+
+    done = service.wait_state(url, "COMPLETED")
+    assert done["current_step_index"] is None
+    assert done["steps"] == [step_status(VALIDATE, "COMPLETED", 1), step_status(CONVERT, "COMPLETED", 2)]
+    assert service.client.get(done["result_url"]).raise_for_status().json() == [{"sku": "SKU-A", "code": "0017"}]
+    validation, conversion = stored_steps(service.data, job_id)
+    assert validation == first_validation
+    assert conversion["input_file"] == upload_path
+    assert conversion["started_at"] <= conversion["finished_at"]
+    assert conversion["output_file"] == f"{job_id}.attempt-2.json"
+    with closing(sqlite3.connect(service.data / "jobs.sqlite3")) as db:
+        assert db.execute("SELECT result_file FROM jobs WHERE id = ?", (job_id,)).fetchone() == (conversion["output_file"],)
+
+
+def test_retry_uses_input_saved_by_first_claim(tmp_path, monkeypatch):
+    from pipeline import store
+
+    monkeypatch.setattr(store, "DATA", tmp_path)
+    store.initialize()
+    store.enqueue("job", "owner-a", "upload.csv", "inventory.csv", len(CSV_A), [VALIDATE, CONVERT])
+    store.claim()
+    first_start = "2000-01-01T00:00:00+00:00"
+    with store.database() as db:
+        db.execute("""
+            UPDATE steps SET state = 'COMPLETED', output_file = 'validated.csv'
+            WHERE job_id = 'job' AND position = 0
+        """)
+        conversion = store.start_step(db, "job", 1, first_start)
+    assert (conversion.input_file, conversion.attempt) == ("validated.csv", 1)
+    assert stored_steps(tmp_path, "job")[1]["input_file"] == "validated.csv"
+
+    # Distinguish a fresh predecessor lookup from recovery of the saved claim.
+    with store.database() as db:
+        db.execute("UPDATE steps SET output_file = 'different.csv' WHERE job_id = 'job' AND position = 0")
+    retried = store.claim()
+    assert (retried.input_file, retried.attempt) == ("validated.csv", 2)
+    saved = stored_steps(tmp_path, "job")[1]
+    assert saved["input_file"] == "validated.csv"
+    assert saved["started_at"] > first_start
+    assert saved["finished_at"] is None
+
+
 def test_validate_then_convert_reports_ordered_status(service):
     csv = b'sku,code,note\r\nSKU-A,0017,"tea, green\nsecond line"\r\n'
     url = submit(service.client, csv, CHAIN)
@@ -248,6 +339,8 @@ def test_validate_then_convert_reports_ordered_status(service):
         assert (service.data / path).read_bytes() == csv
         positions = db.execute("SELECT position FROM steps WHERE job_id = ? ORDER BY position", (job_id,))
         assert positions.fetchall() == [(0,), (1,)]
+    for row in stored_steps(service.data, job_id):
+        assert all(row[field] is None for field in ("input_file", "output_file", "started_at", "finished_at"))
 
     worker = service.worker("after-claim")
     service.wait_stopped(worker)
@@ -279,6 +372,10 @@ def assert_validation_failed(service, url, attempts, error):
     with closing(sqlite3.connect(service.data / "jobs.sqlite3")) as db:
         assert db.execute("SELECT result_file FROM jobs WHERE id = ?", (status["id"],)).fetchone() == (None,)
     assert not list(service.data.glob(f"{status['id']}.attempt-*.json"))
+    validation, skipped = stored_steps(service.data, status["id"])
+    assert validation["started_at"] <= validation["finished_at"]
+    assert validation["output_file"] is None
+    assert all(skipped[field] is None for field in ("input_file", "output_file", "started_at", "finished_at"))
 
 
 def test_validation_failure_skips_conversion(service):
@@ -363,6 +460,10 @@ def test_migrated_jobs_preserve_status_and_owner_download(service, api_keys):
             ("old-fail", 0), ("old-ok", 0)
         ]
     for job_id, state, error in (("old-ok", "COMPLETED", None), ("old-fail", "FAILED", "old error")):
+        migrated, = stored_steps(service.data, job_id)
+        assert migrated["input_file"] == "saved.csv"
+        assert migrated["output_file"] == ("published.json" if state == "COMPLETED" else None)
+        assert migrated["started_at"] is None and migrated["finished_at"] is None
         url = f"/jobs/{job_id}"
         status = service.client.get(url).raise_for_status().json()
         assert status["state"] == state
@@ -372,6 +473,48 @@ def test_migrated_jobs_preserve_status_and_owner_download(service, api_keys):
             assert service.client.get(endpoint, headers={"Authorization": f"Bearer {api_keys['owner-b']}"}).status_code == 404
     assert service.client.get("/jobs/old-ok/result").raise_for_status().content == content
     assert service.client.get("/jobs/old-fail/result").status_code == 409
+
+
+def test_upgrade_recovers_running_conversion_from_ordered_steps(service, monkeypatch):
+    from pipeline import store
+
+    url = submit(service.client, pipeline=CHAIN)
+    job_id = url.rsplit("/", 1)[1]
+    path = f"{job_id}.csv"
+    service.api.terminate()
+    service.api.wait(timeout=10)
+    # Restore the 2.1 layout and seed its committed handoff on the isolated volume.
+    with closing(sqlite3.connect(service.data / "jobs.sqlite3")) as db, db:
+        for column in ("input_file", "output_file", "started_at", "finished_at"):
+            db.execute(f"ALTER TABLE steps DROP COLUMN {column}")
+        db.execute("UPDATE jobs SET state = 'PROCESSING' WHERE id = ?", (job_id,))
+        db.execute("""
+            UPDATE steps SET state = 'COMPLETED', attempts = 1, validated_bytes = ?, validated_type = 'csv'
+            WHERE job_id = ? AND position = 0
+        """, (len(CSV_A), job_id))
+        db.execute("UPDATE steps SET state = 'RUNNING', attempts = 1 WHERE job_id = ? AND position = 1", (job_id,))
+
+    monkeypatch.setattr(store, "DATA", service.data)
+    store.initialize()
+    migrated = stored_steps(service.data, job_id)
+    service.start_api()  # Initializes the same volume a second time.
+    assert stored_steps(service.data, job_id) == migrated
+    validation, conversion = migrated
+    assert (validation["input_file"], validation["output_file"], conversion["input_file"]) == (path, path, path)
+    assert (validation["validated_type"], validation["validated_bytes"]) == ("csv", len(CSV_A))
+    assert conversion["output_file"] is None
+    assert all(row["started_at"] is None and row["finished_at"] is None for row in migrated)
+    status = service.client.get(url).raise_for_status().json()
+    assert status["steps"] == [step_status(VALIDATE, "COMPLETED", 1), step_status(CONVERT, "RUNNING", 1)]
+
+    service.worker()
+    done = service.wait_state(url, "COMPLETED")
+    assert done["steps"] == [step_status(VALIDATE, "COMPLETED", 1), step_status(CONVERT, "COMPLETED", 2)]
+    assert service.client.get(done["result_url"]).raise_for_status().json() == [{"sku": "SKU-A", "code": "0017"}]
+    completed_validation, retried = stored_steps(service.data, job_id)
+    assert completed_validation == validation
+    assert retried["output_file"] == f"{job_id}.attempt-2.json"
+    assert retried["started_at"] <= retried["finished_at"]
 
 
 def large_upload(client, size):

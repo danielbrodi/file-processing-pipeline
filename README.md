@@ -1,8 +1,8 @@
 # File processing pipeline
 
-Upload CSV, a JSON array of flat objects, or a ZIP containing one CSV or JSON file. A pipeline can extract the input, validate and transform records, convert between CSV and JSON, gzip the result, and notify an approved webhook. Poll the job and download the final file with the same owner's bearer key.
+Submit a file up to 100 MB and an ordered pipeline to `POST /jobs`. The API returns `202` and a job ID once it has saved the upload and queued the steps. Use the same owner's bearer key to check progress and download the result.
 
-Try the [five-step contacts demo](#five-step-contacts-demo) to see the webhook arrive locally and download the gzip as its owner. The [four-step example](#download-gzip-or-extract-a-zip) uses the same contacts without a receiver.
+The contacts demo validates a CSV, selects `name` and `email`, converts the records to JSON, compresses the result, and sends its location to a local webhook receiver. It runs entirely on one host. [Run the five-step demo](#five-step-contacts-demo) · [Run the tests](#verify) · [Read the design decisions](DECISIONS.md)
 
 ## Tech stack
 
@@ -38,7 +38,7 @@ Each additional owner gets its own entry and key. Reuse the same owner ID to ret
 docker compose up --build -d
 ```
 
-The API listens on `http://127.0.0.1:8000`. One worker processes jobs on this host. The named volume retains files and job state when containers restart.
+The API listens on `http://127.0.0.1:8000`. One file worker processes the queue, so a second upload can receive its ID while the first job runs. A separate dispatcher sends webhooks. The named volume retains job state and files across container restarts. [Architecture](context/architecture.md)
 
 ## Five-step contacts demo
 
@@ -214,7 +214,7 @@ Results are available for 24 hours after publication by default. Set `PIPELINE_R
 
 At the deadline, status still reports `COMPLETED` with its step history, `result_url` becomes null and new owner downloads receive `410 Gone`. A download admitted before the deadline can finish. Another owner's key continues to receive `404`.
 
-The worker reclaims input and intermediate files after a job reaches a terminal state. A file shared with a live input or retained result stays on disk. Physical deletion runs between jobs and while idle. On older volumes, a completed result with an unknown publication time gets 24 hours from the first upgrade. Restarting the services preserves that deadline.
+The worker reclaims input and intermediate files after a job reaches a terminal state. A file shared with a live input or retained result stays on disk. Physical deletion runs between jobs and while idle. On older volumes, a completed result with an unknown publication time gets 24 hours from the first upgrade. Restarting the services preserves that deadline. [Retention tests](tests/test_retention.py)
 
 For the first upgrade from a version without retention, finish active uploads, run `docker compose stop api worker`, then `docker compose up --build -d` with the same data volume. Older upload handlers did not take the lock used during the initial orphan inventory.
 

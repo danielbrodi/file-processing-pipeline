@@ -130,17 +130,24 @@ Append this final step to the [contacts pipeline](examples/contacts-gzip.json), 
 {"step":"notify","params":{"webhook_url":"https://partner.example/events"}}
 ```
 
-File publication makes the job `COMPLETED` and exposes the result immediately. Owner status includes `delivery` with its stable `event_id`, `state`, `attempts` and `error`. A separate dispatcher sends one JSON POST. Resolve its relative `result_url` against the file processing API base URL. Downloading requires the owner's key.
+File publication makes the job `COMPLETED` and exposes the result immediately. The dispatcher sends a JSON POST using the same payload on every attempt. Resolve its relative `result_url` against the file processing API base URL. Downloading requires the owner's key.
 
 ```json
 {"event_id":"evt-example","job_id":"job-example","state":"COMPLETED","result_url":"/jobs/job-example/result"}
 ```
 
-Delivery progresses from `PENDING` to `SENDING`. A 2xx response marks it `DELIVERED`. Other responses, including redirects, a five-second timeout, transport errors or a removed endpoint mark it `FAILED`. The notify step records the outcome separately from file processing. A pending event survives restart. A dispatcher interrupted during a claimed attempt records an unknown receiver outcome on restart. Automatic retries are planned for slice 3.2.
+Set `PIPELINE_MAX_WEBHOOK_ATTEMPTS` in the Compose environment and recreate the worker to change the budget for newly published events. The default is three total attempts, including the first. Each send has a five-second deadline. Record the event ID together with the receiver's effect so a retry after a lost acknowledgment can safely acknowledge the same event again.
+
+Owner status includes `delivery.event_id`, `state`, `attempts`, `max_attempts`, `error` and UTC `next_attempt_at`. Pending events are due at publication. A claim counts one attempt and marks the delivery `SENDING`. A 2xx response marks it `DELIVERED`.
+
+- Connection failures, timeouts, interrupted claims, receiver disconnects, HTTP 429 and HTTP 5xx use `RETRY_WAIT` while budget remains. Status shows the last error and the next send time. Delays start at one second and double to a 60-second maximum. A restart preserves the due time. The notify step is pending between sends.
+- Spending the last attempt on a retryable failure marks delivery `EXHAUSTED`. Redirects, other 4xx responses, and revoked endpoints mark it `FAILED` immediately. Both states mark notify failed. The job retains its completed state and file-step history.
+
+When upgrading a 3.1 volume, stop the running services with `docker compose stop api worker dispatcher`, then run `docker compose up --build -d`. This prevents older senders or cleanup workers from using the new queue. Events already published keep one total attempt. Recovery marks an interrupted legacy send `EXHAUSTED` with its receiver outcome unknown. Previously terminal outcomes and deadlines are preserved.
 
 ## Result retention
 
-Results are available for 24 hours after publication by default. Set `PIPELINE_RESULT_RETENTION_SECONDS` to a positive integer and recreate the services to change the lifetime for future results. Poll the owner's status URL for the UTC `result_expires_at` deadline. It is null before publication and while delivery is pending or sending. While held, the published result stays downloadable. Successful and failed delivery both guarantee a full retention window from delivery finish, using the lifetime saved at publication. The later of this deadline and the original deadline applies.
+Results are available for 24 hours after publication by default. Set `PIPELINE_RESULT_RETENTION_SECONDS` to a positive integer and recreate the services to change the lifetime for future results. Poll the owner's status URL for the UTC `result_expires_at` deadline. It is null before publication and while delivery is pending, sending or waiting to retry. While held, the published result stays downloadable. Successful and failed delivery both guarantee a full retention window from delivery finish, using the lifetime saved at publication. The later of this deadline and the original deadline applies.
 
 At the deadline, status still reports `COMPLETED` with its step history, `result_url` becomes null and new owner downloads receive `410 Gone`. A download admitted before the deadline can finish. Another owner's key continues to receive `404`.
 

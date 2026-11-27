@@ -22,7 +22,14 @@ def local_receiver():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
+            event = json.loads(body)
+            if event["event_id"] not in server.seen_ids:
+                server.seen_ids.add(event["event_id"])
+                server.effects.append(event["job_id"])
             server.received.append((self.command, self.path, dict(self.headers), body))
+            if server.drop_first_ack and len(server.received) == 1:
+                self.close_connection = True
+                return
             server.release.wait(timeout=10)
             self.send_response(server.status)
             if server.location:
@@ -40,6 +47,9 @@ def local_receiver():
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.endpoint = f"http://127.0.0.1:{server.server_port}/completed?token=receiver-secret"
         server.received = []
+        server.seen_ids = set()
+        server.effects = []
+        server.drop_first_ack = False
         server.status = 204
         server.location = None
         server.release = Event()
@@ -65,10 +75,12 @@ def notify(endpoint):
     return {"step": "notify", "params": {"webhook_url": endpoint}}
 
 
-def wait_delivery(service, url, state):
+def wait_delivery(service, url, state, attempts=None):
     def reached():
         status = service.client.get(url).raise_for_status().json()
-        return status if status.get("delivery", {}).get("state") == state else None
+        delivery = status.get("delivery", {})
+        if delivery.get("state") == state and (attempts is None or delivery["attempts"] == attempts):
+            return status
     return until(reached)
 
 
@@ -81,7 +93,8 @@ def test_contacts_publish_restart_then_send(receiver, service, api_keys):
     pending = wait_delivery(service, url, "PENDING")
     job_id = pending["id"]
     event_id = pending["delivery"]["event_id"]
-    assert pending["delivery"] == {"event_id": event_id, "state": "PENDING", "attempts": 0, "error": None}
+    assert pending["delivery"] == {"event_id": event_id, "state": "PENDING", "attempts": 0, "error": None,
+                                   "max_attempts": 3, "next_attempt_at": pending["finished_at"]}
     assert pending["state"] == "COMPLETED" and pending["current_step_index"] is None
     assert pending["steps"][-1]["state"] == "PENDING" and pending["result_expires_at"] is None
     response = service.client.get(pending["result_url"]).raise_for_status()
@@ -99,7 +112,7 @@ def test_contacts_publish_restart_then_send(receiver, service, api_keys):
     service.worker()
     service.start("pipeline.dispatcher")
     done = wait_delivery(service, url, "DELIVERED")
-    assert done["delivery"] == {**pending["delivery"], "attempts": 1, "state": "DELIVERED"}
+    assert done["delivery"] == {**pending["delivery"], "attempts": 1, "state": "DELIVERED", "next_attempt_at": None}
     assert done["finished_at"] == pending["finished_at"] and done["steps"][:-1] == pending["steps"][:-1]
     assert [s["attempts"] for s in done["steps"]] == [1] * 5
     assert all(s["state"] == "COMPLETED" for s in done["steps"])
@@ -114,7 +127,7 @@ def test_contacts_publish_restart_then_send(receiver, service, api_keys):
         assert key not in repr(receiver.received) and key not in logs
 
 
-@pytest.mark.parametrize("response_code,terminal", [(204, "DELIVERED"), (503, "FAILED")])
+@pytest.mark.parametrize("response_code,terminal", [(204, "DELIVERED"), (403, "FAILED")])
 def test_hold_and_terminal_window(receiver, timed, monkeypatch, response_code, terminal):
     service = timed
     receiver.status = response_code
@@ -138,7 +151,7 @@ def test_hold_and_terminal_window(receiver, timed, monkeypatch, response_code, t
     clock(service, 70)
     receiver.release.set()
     done = wait_delivery(service, url, terminal)
-    error = None if response_code == 204 else "HTTP 503"
+    error = None if response_code == 204 else "HTTP 403"
     assert done["steps"][-1]["error"] == done["delivery"]["error"] == error
     assert done["state"] == "COMPLETED" and done["error"] is None
     assert done["finished_at"] == pending["finished_at"] and done["current_step_index"] is None
@@ -199,7 +212,8 @@ def test_cancelled_and_failed_file_jobs_skip_notify(receiver, service, monkeypat
 
 
 @pytest.mark.parametrize("interrupt", [False, True], ids=["timeout", "dispatcher-death"])
-def test_slow_or_interrupted_send(receiver, service, interrupt):
+def test_slow_or_interrupted_send(receiver, service, monkeypatch, interrupt):
+    monkeypatch.setenv("PIPELINE_MAX_WEBHOOK_ATTEMPTS", "1")
     receiver.release.clear()
     url = submit(service, CSV_A, "csv", [CONVERT, notify(receiver.endpoint)])
     service.worker()
@@ -209,7 +223,7 @@ def test_slow_or_interrupted_send(receiver, service, interrupt):
         dispatcher.kill()
         dispatcher.wait(timeout=10)
         service.start("pipeline.dispatcher")
-    done = wait_delivery(service, url, "FAILED")
+    done = wait_delivery(service, url, "EXHAUSTED")
     assert done["delivery"]["error"] == ("Delivery interrupted; receiver outcome unknown" if interrupt
                                          else "Delivery timed out")
     assert done["delivery"]["attempts"] == 1 and len(receiver.received) == 1

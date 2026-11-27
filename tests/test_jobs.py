@@ -413,7 +413,8 @@ def test_validation_retry_exhaustion_skips_conversion(service):
 
 
 def test_upload_rejects_invalid_pipeline_or_header(service):
-    for steps in ([CONVERT, VALIDATE], [VALIDATE], [{**VALIDATE, "params": {"expected_type": "json"}}, CONVERT]):
+    wrong_type = {"step": "validate", "params": {"expected_type": "json"}}
+    for steps in ([CONVERT, VALIDATE], [wrong_type], [wrong_type, CONVERT]):
         assert upload(service.client, pipeline=json.dumps({"pipeline": steps})).status_code == 422
     for header in (b"sku,sku\n", b"sku,\xff\n"):
         assert upload(service.client, header, pipeline=CHAIN).status_code == 415

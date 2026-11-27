@@ -99,6 +99,23 @@ def test_csv_transform_quoted_multiline_and_chain(service):
     assert download(service, url, "json").json() == [{"label": "green,\ntea", "sku": "0017"}]
 
 
+@pytest.mark.parametrize("fmt,bad_header,bad_record", [
+    ("csv", b"sku,sku\n", b"sku,label\n0017,tea\n0042\n"),
+    ("json", b'{"sku":"0017"}', b'[{"sku":"0017"},{"sku":'),
+])
+def test_standalone_validation_rejects_invalid_input(service, fmt, bad_header, bad_record):
+    steps = [validate_as(fmt)]
+    assert post(service, bad_header, fmt, steps).status_code == 415
+    url = submit(service, bad_record, fmt, steps)
+    service.worker()
+    failed = service.wait_state(url, "FAILED")
+    step, = failed["steps"]
+    assert step["step"] == "validate" and step["state"] == "FAILED"
+    assert failed["error"] and failed["error"] == step["error"]
+    assert failed["result_url"] is None
+    assert service.client.get(url + "/result").status_code == 409
+
+
 def test_json_to_csv_header_round_trip(service):
     rows = [{" sku ": "0017", "label,short": "green"}, {"label,short": "black", " sku ": "0042"}]
     service.worker()

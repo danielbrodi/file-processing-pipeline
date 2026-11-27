@@ -118,6 +118,14 @@ curl -sS -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8000/jobs/JOB_ID/r
 
 The example result is `[{"sku":"SKU-A","code":"0017"}]`. Uploads accept comma-delimited UTF-8 CSV (including a UTF-8 BOM) up to 100,000,000 file bytes with a `.csv` filename and a header of distinct, nonempty names. Quote fields containing commas or newlines. A malformed data row produces `FAILED` and an error in the step status.
 
+To validate the CSV on its own, send the following request. For JSON, use `examples/products.json`, `application/json`, and `"expected_type":"json"`.
+
+```sh
+curl -sS -H "Authorization: Bearer $API_KEY" -F "file=@examples/inventory.csv;type=text/csv" --form-string 'pipeline={"pipeline":[{"step":"validate","params":{"expected_type":"csv"}}]}' http://127.0.0.1:8000/jobs
+```
+
+After `202`, poll the returned `status_url`. On success, `result_url` serves the original uploaded bytes to the owner for the configured retention period. A malformed record makes the job and its validation step `FAILED`. The status includes the error, and a download request returns `409`.
+
 To validate before converting, use this JSON as the multipart `pipeline` field with the same CSV upload.
 
 ```json
@@ -155,7 +163,7 @@ sku,label
 0017,GREEN
 ```
 
-- Both formats accept an optional leading `validate` with a matching `expected_type`, followed by `transform`, `convert`, or both. A terminal transform preserves the input format. Convert accepts the opposite format in `output_format`.
+- Both formats accept `validate` alone or as the first step before `transform` or `convert`. Its `expected_type` must match the upload. A terminal transform preserves the input format. Convert accepts the opposite format in `output_format`.
 - Transform applies `filter` first, then `operations` in list order (`trim`, `uppercase`, `lowercase` on strings), then `select_columns` in list order. Supply at least one of the three parameters. String equality is case-sensitive. Numeric equality compares exact values. Booleans and numbers are distinct. Missing requested fields or incompatible operations fail the step.
 - A JSON upload uses UTF-8 and a top-level array. Admission checks the opening bracket. The worker reads through EOF and requires flat objects with distinct keys and scalar values. JSON transforms preserve scalar types. JSON numbers in filters, status, and output retain their numeric value, including integers beyond 64 bits and exact decimals.
 - JSON-to-CSV uses the first object's key order. That object must have at least one field, and each key must be a nonblank, printable CSV column name. Valid names keep their original spelling and spaces. Later objects must have the same keys, in any order. Strings retain their contents, numbers use exact numeric text, booleans use `true` or `false`, and null produces an empty cell. CSV-to-JSON reads every cell as a string. Standard CSV quoting handles commas, quotes, and embedded newlines.

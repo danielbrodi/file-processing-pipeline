@@ -86,8 +86,10 @@ def wait_delivery(service, url, state, attempts=None):
 
 def test_contacts_publish_restart_then_send(receiver, service, api_keys):
     examples = Path(__file__).resolve().parents[1] / "examples"
-    steps = json.loads((examples / "contacts-gzip.json").read_bytes())["pipeline"]
-    url = submit(service, (examples / "contacts.csv").read_bytes(), "csv", [*steps, notify(receiver.endpoint)])
+    steps = json.loads((examples / "contacts-notify.json").read_bytes())["pipeline"]
+    assert steps[-1] == notify("http://receiver:8080/events")
+    steps[-1]["params"]["webhook_url"] = receiver.endpoint
+    url = submit(service, (examples / "contacts.csv").read_bytes(), "csv", steps)
     worker = service.worker("after-publish")
     service.wait_stopped(worker)
     pending = wait_delivery(service, url, "PENDING")

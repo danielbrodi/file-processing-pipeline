@@ -2,10 +2,18 @@
 
 ## 1. Large File Handling
 
-- **Approach chosen** — Count incoming CSV or JSON bytes while writing multipart chunks directly to a temporary file. The file limit is 100,000,000 bytes and the pipeline field limit is 64 KiB. The worker reads CSV logical records or JSON parser events. It builds one flat JSON object at a time and rejects nested data at its opening token. Exact decimal parsing and encoding preserve numeric values through filtering, intermediate JSON, persisted parameters, and status.
+- **Approach chosen** — Count incoming CSV, JSON or ZIP bytes while writing multipart chunks directly to a temporary file. The file limit is 100,000,000 bytes and the pipeline field limit is 64 KiB. The worker reads CSV logical records or JSON parser events. It builds one flat JSON object at a time and rejects nested data at its opening token. Exact decimal parsing and encoding preserve numeric values through filtering, intermediate JSON, persisted parameters, and status.
 - **Why** — Receiving a fully parsed upload would allow temporary spooling before the handler could enforce the file limit. Incremental parsing enforces it during receipt and avoids a second full-size disk copy.
-- **Archives** — Gzip and ZIP member data use 64 KiB copy chunks. The worker checks the ZIP catalog size before opening it because Python's ZIP reader builds its member list during construction. The catalog limit is 64 KiB, and the separate configurable extraction limit counts bytes written. A 176,366-byte Python ZIP expanded to 64,000,006 CSV bytes with 22.3 MiB worker peak RSS on the Linux test container. CSV header validation can require more memory for wider headers. [Archive implementation](pipeline/archives.py) · [Integration tests](tests/test_archives.py)
-- **Memory usage** — Upload buffers depend on incoming chunk size. The JSON parser reads 64 KiB chunks. Peak usage also depends on the largest token, record, CSV header, and encoded output record. In a Linux Compose run, 100,000 JSON records (99,900,001 bytes) used 51.4 MiB API and 20.8 MiB worker peak RSS. The 100,000,000-byte CSV fixture used 51.1 MiB API and 20.7 MiB worker peak RSS. Both fixtures have roughly 1 KB records. A single much wider record can require more memory. [JSON measurement](tests/test_transforms.py) · [CSV measurement](tests/test_jobs.py)
+- **Archives** — Gzip and ZIP member data use 64 KiB copy chunks. The worker checks the ZIP catalog size before opening it because Python's ZIP reader builds its member list during construction. The catalog limit is 64 KiB. The configurable extraction limit counts bytes written and defaults to 100,000,000. [Archive implementation](pipeline/archives.py)
+- **Memory measurements** — The fresh-checkout Linux Compose suite read peak RSS from each process's `VmHWM` after the result download. The record fixtures use roughly 1 KB per record. Incoming multipart chunks, the JSON parser's 64 KiB reads, the largest token or CSV header, and the encoded output record all contribute to memory usage. Wider records can raise these peaks.
+
+| Release fixture | API peak RSS | File worker peak RSS |
+| --- | ---: | ---: |
+| 100,000,000-byte CSV converted to JSON | 56.3 MiB | 22.7 MiB |
+| 99,900,001-byte JSON array with 100,000 records converted to CSV | 56.4 MiB | 22.5 MiB |
+| 176,366-byte ZIP expanded to 64,000,006 CSV bytes | 55.8 MiB | 22.7 MiB |
+
+With chunked multipart uploads and no `Content-Length`, the exact-limit CSV returned `202`. A 100,000,001-byte file returned `413` and left the job queue empty. [CSV limit and memory tests](tests/test_jobs.py) · [JSON measurement](tests/test_transforms.py) · [ZIP measurement](tests/test_archives.py)
 
 ## 2. Step Failure Strategy
 
@@ -30,4 +38,4 @@
 
 ## 5. One Thing I Would Do Differently With More Time
 
-**Open until implementation review.** Which simplification had the most significant observed cost, and what change would address it?
+I would give each stored artifact an identity in the first schema and record which jobs use it. Validation can pass its input path through unchanged, so one file can be the upload, a completed step's output and the published result. Adding retention later required rebuilding those relationships from job and step paths and scanning historical attempt filenames for orphans. The upgrade test recreates two jobs sharing one CSV. Cleanup must preserve the bytes until the later job's deadline. Recording those references at creation would have made the retention migration smaller. [Reference migration](pipeline/retention.py) · [Historical inventory](pipeline/cleanup.py) · [Shared-file upgrade test](tests/test_retention.py)

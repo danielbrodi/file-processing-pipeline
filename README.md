@@ -2,6 +2,8 @@
 
 Upload CSV, a JSON array of flat objects, or a ZIP containing one CSV or JSON file. A pipeline can extract the input, validate and transform records, convert between CSV and JSON, gzip the result, and notify an approved webhook. Poll the job and download the final file with the same owner's bearer key.
 
+Try the [five-step contacts demo](#five-step-contacts-demo) to see the webhook arrive locally and download the gzip as its owner. The [four-step example](#download-gzip-or-extract-a-zip) uses the same contacts without a receiver.
+
 ## Tech stack
 
 | Component | Technology |
@@ -37,6 +39,67 @@ docker compose up --build -d
 ```
 
 The API listens on `http://127.0.0.1:8000`. One worker processes jobs on this host. The named volume retains files and job state when containers restart.
+
+## Five-step contacts demo
+
+Set the owner key using [Run](#run). From the repository root, allow the example endpoint and start the optional receiver. It listens inside the Compose network. The [five-step pipeline](examples/contacts-notify.json) validates the contacts CSV, selects two columns, converts to JSON, compresses it, and sends a completion event.
+
+**PowerShell**
+
+```powershell
+$env:PIPELINE_WEBHOOK_ENDPOINTS = '["http://receiver:8080/events"]'
+docker compose --profile demo up --build -d
+$api = 'http://127.0.0.1:8000'
+curl.exe -fsS --retry 8 --retry-delay 1 --retry-all-errors "$api/openapi.json" -o NUL
+$auth = @{ Authorization = "Bearer $API_KEY" }
+$job = curl.exe -fsS -H "Authorization: Bearer $API_KEY" -F "file=@examples/contacts.csv;type=text/csv" -F "pipeline=<examples/contacts-notify.json" "$api/jobs" | ConvertFrom-Json
+```
+
+Poll these two lines until `delivery.state` is `DELIVERED`. If the job or delivery fails, inspect `$status.steps` for the error.
+
+```powershell
+$status = Invoke-RestMethod "$api$($job.status_url)" -Headers $auth
+$status.delivery
+```
+
+```powershell
+docker compose logs --no-log-prefix receiver
+$file = Join-Path $env:TEMP "$($job.id).json.gz"
+curl.exe -fsS -D - -H "Authorization: Bearer $API_KEY" "$api$($status.result_url)" -o $file
+py -3.13 -c "import gzip,json,sys; print(json.load(gzip.open(sys.argv[1])))" $file
+```
+
+**POSIX shell** (curl, Python 3 and gzip)
+
+```sh
+export PIPELINE_WEBHOOK_ENDPOINTS='["http://receiver:8080/events"]'
+docker compose --profile demo up --build -d
+api=http://127.0.0.1:8000
+curl -fsS --retry 8 --retry-delay 1 --retry-all-errors "$api/openapi.json" -o /dev/null
+job=$(curl -fsS -H "Authorization: Bearer $API_KEY" -F "file=@examples/contacts.csv;type=text/csv" -F "pipeline=<examples/contacts-notify.json" "$api/jobs")
+status_url=$(printf '%s' "$job" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status_url"])')
+```
+
+Repeat the status request until `delivery.state` is `DELIVERED`, then read the receiver log and download the attachment.
+
+```sh
+curl -fsS -H "Authorization: Bearer $API_KEY" "$api$status_url"
+```
+
+```sh
+docker compose logs --no-log-prefix receiver
+file=$(mktemp)
+curl -fsS -D - -H "Authorization: Bearer $API_KEY" "$api$status_url/result" -o "$file"
+gzip -dc "$file"
+```
+
+Match the logged `event_id` to `delivery.event_id`, and `job_id`, `state` and `result_url` to the owner's status. The download headers identify `<job-id>.json.gz` and `application/gzip`. The decoded records are
+
+```json
+[{"name":"Ada","email":"ada@example.net"},{"name":"Lee, Jo","email":"jo@example.net"}]
+```
+
+Use `docker compose --profile demo down` to stop the demo.
 
 ## Submit a CSV
 

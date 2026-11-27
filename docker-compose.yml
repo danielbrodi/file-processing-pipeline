@@ -35,6 +35,12 @@ services:
     restart: on-failure
     volumes:
       - data:/data
+  receiver:
+    profiles: ["demo"]
+    image: python:3.13-slim
+    command: ["python", "/demo/receiver.py"]
+    volumes:
+      - ./examples/receiver.py:/demo/receiver.py:ro
   tests:
     profiles: ["test"]
     build:

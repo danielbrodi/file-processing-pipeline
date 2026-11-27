@@ -8,7 +8,7 @@ The queue tracks work awaiting execution. A worker executes steps in order and p
 
 ## Processing steps
 
-The initial release must support chaining **all five** step types. The first milestone delivers CSV-to-JSON conversion from upload through download.
+The release supports chaining all five step types. The first milestone delivered CSV-to-JSON conversion from upload through download.
 
 | Step | Behavior |
 | --- | --- |
@@ -35,8 +35,8 @@ For example, a client could submit a contacts CSV with this sequence:
 ## Delivery milestones
 
 1. **Upload through download (complete in [PR #3](https://github.com/danielbrodi/file-processing-pipeline/pull/3)).** A client uploads a CSV, receives a job ID, checks its status, and downloads the converted JSON.
-2. **File processing and chaining (next).** Support validation, CSV and JSON transformations, conversion in both directions, gzip compression, and ZIP extraction. Run the first four steps of the contacts pipeline above. Decompress the downloaded gzip file and verify that each JSON record contains only `name` and `email` and that their values match the input. Verify JSON-to-CSV conversion and ZIP extraction separately.
-3. **Webhook notification (planned).** Run the full five-step example. Verify the downloaded result and check that the webhook payload contains the job status and result location. The result stays available to its owner if delivery fails.
+2. **File processing and chaining (implemented).** The four-step contacts example produces a gzip containing each input contact's name and email. JSON-to-CSV conversion and ZIP extraction also have public API coverage. [Archive tests](../tests/test_archives.py) · [Record tests](../tests/test_transforms.py)
+3. **Webhook notification (implemented).** The five-step example publishes the result and queues a completion event. The event identifies the job, its state and its owner-scoped result location. Delivery retries reuse the event ID and hold the download through the retry window. [Local demo](../README.md#five-step-contacts-demo) · [Retry tests](../tests/test_delivery_retries.py)
 
 See the [developer delivery plan](delivery-plan.md) for slice order, dependencies, and acceptance checks.
 
@@ -77,6 +77,6 @@ Each step has its own state: **PENDING**, **RUNNING**, **COMPLETED**, **FAILED**
 
 First prove the path from upload to result download with a simple pipeline, then add steps incrementally. Use real CSV and JSON fixtures. Useful failure cases include malformed input and a disk filling up while a worker writes an output.
 
-## Open design choices
+## Implementation references
 
-The [architecture note](architecture.md) describes the implemented milestone. Review transform parameter names before implementing them. Explain framework, queue, storage, and step choices in the PRs that introduce them. [Design decisions](../DECISIONS.md) covers large files, step failures, cleanup, progress tracking, and one retrospective.
+The architecture note describes the API, file worker and dispatcher. The runnable examples give the accepted pipeline parameters. Design decisions record the measured memory use, failure and cleanup behavior, progress tracking and release retrospective. [Architecture](architecture.md) · [Examples](../README.md#submit-a-csv) · [Design decisions](../DECISIONS.md)

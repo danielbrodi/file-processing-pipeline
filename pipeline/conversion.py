@@ -14,13 +14,16 @@ MAX_FILE_BYTES = 100_000_000
 csv.field_size_limit(MAX_FILE_BYTES)
 
 
-def read_header(reader):
-    header = next(reader, None)
+def checked_header(header):
     if not header or any(not name.strip() or not name.isprintable() for name in header):
         raise ValueError("CSV requires a nonempty text header for each column")
     if len(header) != len(set(header)):
         raise ValueError("CSV column names must be unique")
     return header
+
+
+def read_header(reader):
+    return checked_header(next(reader, None))
 
 
 def check_csv(path: Path, progress=None):
@@ -132,7 +135,7 @@ def write_csv(output, header, records):
         writer.writerow(header)
     for number, record in enumerate(records, 1):
         if header is None:
-            header = list(record)
+            header = checked_header(list(record))
             fields = set(header)
             writer.writerow(header)
         if record.keys() != fields:

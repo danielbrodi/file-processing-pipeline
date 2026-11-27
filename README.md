@@ -1,6 +1,6 @@
 # File processing pipeline
 
-Upload CSV, a JSON array of flat objects, or a ZIP containing one CSV or JSON file. A pipeline can extract the input, validate and transform records, convert between CSV and JSON, and gzip the result. Poll the job and download the final file with the same owner's bearer key.
+Upload CSV, a JSON array of flat objects, or a ZIP containing one CSV or JSON file. A pipeline can extract the input, validate and transform records, convert between CSV and JSON, gzip the result, and notify an approved webhook. Poll the job and download the final file with the same owner's bearer key.
 
 ## Tech stack
 
@@ -9,7 +9,7 @@ Upload CSV, a JSON array of flat objects, or a ZIP containing one CSV or JSON fi
 | Runtime | Python 3.13 |
 | API | FastAPI with Uvicorn |
 | Job state and queue | SQLite |
-| File storage | Local Docker volume shared by API and worker |
+| File storage | Local Docker volume shared by the API, file worker and webhook dispatcher |
 | Deployment | Linux containers with Docker Compose |
 
 ## Run
@@ -120,9 +120,27 @@ ZIP support covers ordinary single-disk archives with one regular data member, o
 
 Set `PIPELINE_MAX_EXPANDED_BYTES` to a positive integer in the Compose environment to change the worker's extraction limit (default 100,000,000). Recreate the worker to apply it. The limit counts member bytes during extraction. The separate upload limit remains 100,000,000 file bytes.
 
+## Receive a completion webhook
+
+Set `PIPELINE_WEBHOOK_ENDPOINTS` to a JSON array of complete HTTP or HTTPS URLs reachable from the dispatcher container, for example `["https://partner.example/events"]`. Use canonical URL spelling, including the exact path and query. URL usernames, passwords and fragments are invalid. The default list is empty. Recreate the API and dispatcher to apply changes.
+
+Append this final step to the [contacts pipeline](examples/contacts-gzip.json), substituting your configured endpoint.
+
+```json
+{"step":"notify","params":{"webhook_url":"https://partner.example/events"}}
+```
+
+File publication makes the job `COMPLETED` and exposes the result immediately. Owner status includes `delivery` with its stable `event_id`, `state`, `attempts` and `error`. A separate dispatcher sends one JSON POST. Resolve its relative `result_url` against the file processing API base URL. Downloading requires the owner's key.
+
+```json
+{"event_id":"evt-example","job_id":"job-example","state":"COMPLETED","result_url":"/jobs/job-example/result"}
+```
+
+Delivery progresses from `PENDING` to `SENDING`. A 2xx response marks it `DELIVERED`. Other responses, including redirects, a five-second timeout, transport errors or a removed endpoint mark it `FAILED`. The notify step records the outcome separately from file processing. A pending event survives restart. A dispatcher interrupted during a claimed attempt records an unknown receiver outcome on restart. Automatic retries are planned for slice 3.2.
+
 ## Result retention
 
-Results are available for 24 hours after publication by default. Set `PIPELINE_RESULT_RETENTION_SECONDS` to a positive integer and recreate the services to change the lifetime for future results. Poll the owner's status URL for the UTC `result_expires_at` deadline. It is null until publication.
+Results are available for 24 hours after publication by default. Set `PIPELINE_RESULT_RETENTION_SECONDS` to a positive integer and recreate the services to change the lifetime for future results. Poll the owner's status URL for the UTC `result_expires_at` deadline. It is null before publication and while delivery is pending or sending. While held, the published result stays downloadable. Successful and failed delivery both guarantee a full retention window from delivery finish, using the lifetime saved at publication. The later of this deadline and the original deadline applies.
 
 At the deadline, status still reports `COMPLETED` with its step history, `result_url` becomes null and new owner downloads receive `410 Gone`. A download admitted before the deadline can finish. Another owner's key continues to receive `404`.
 

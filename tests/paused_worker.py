@@ -28,6 +28,13 @@ def pause_after_gzip(source, output, progress):
     os.kill(os.getpid(), signal.SIGSTOP)
 
 
+def pause_after_publish(*args):
+    successor = original_complete(*args)
+    if successor is None:
+        os.kill(os.getpid(), signal.SIGSTOP)
+    return successor
+
+
 class PauseDuringWork(worker.AttemptProgress):
     """Schedule checkpoints by real byte counts so host speed cannot move the stop."""
     def __init__(self, step):
@@ -54,6 +61,9 @@ if __name__ == "__main__":
     if sys.argv[1] == "after-gzip-write":
         original_gzip = worker.archives.compress_gzip
         worker.archives.compress_gzip = pause_after_gzip
+    if sys.argv[1] == "after-publish":
+        original_complete = store.complete_step
+        store.complete_step = pause_after_publish
     if sys.argv[1] == "during-work":
         worker.AttemptProgress = PauseDuringWork
     worker.run()

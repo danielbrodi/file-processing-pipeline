@@ -11,7 +11,8 @@
 
 - **Approach chosen** — Reject invalid CSV headers during upload. A malformed later record fails the step reading it. Store its error, fail the job, and skip later pending steps in one transaction. An interrupted step can resume from its saved input under the original ID. Persist its attempt count at claim time and enforce the worker's configured total attempt limit (default 2).
 - **Why** — Validation reads the saved input and leaves its bytes intact. Transforms and conversions write to step- and attempt-specific files. Each claim saves the input path and format. A retry can read the same artifact and write fresh output. The single active worker's process lock releases on exit, so a slow step keeps its claim.
-- **Partial progress** — A step's first claim saves its input from the upload or the previous step's completed output. A retry reads the interrupted step's own input reference. A synced attempt file becomes downloadable when the same transaction records the step output and publishes the job result. An interrupted attempt's JSON may remain on disk. The [crash tests](tests/test_jobs.py) cover death after validation hands off to conversion and after conversion writes its output. Webhook failure and retry behavior remain open.
+- **Partial progress** — A step's first claim saves its input from the upload or the previous step's completed output. A retry reads the interrupted step's own input reference. A synced attempt file becomes downloadable when the same transaction records the step output and publishes the job result. An interrupted attempt's JSON may remain on disk. The [crash tests](tests/test_jobs.py) cover death after validation hands off to conversion and after conversion writes its output.
+- **Webhook failure** — Publication schedules a durable event with a stable ID. An independent sender records its one attempt on the notify step. Delivery errors preserve the completed job and its file-step history. Recovery treats a claimed send as having an unknown receiver outcome. Bounded retries are planned for slice 3.2. [Delivery tests](tests/test_delivery.py)
 
 ## 3. File Cleanup Strategy
 
@@ -19,6 +20,7 @@
 - **Inputs and attempts** — Reserve upload names before writing or renaming, and reserve generated outputs when claiming each attempt. Keep active jobs' files through recovery. A handled write failure still releases partial output before recording failure, which can free space for the SQLite update.
 - **Collection** — Terminal transitions schedule files for cleanup. The worker takes up to 32 indexed candidates per batch between jobs. It records a deletion intent, unlinks and syncs the parent directory, then acknowledges deletion in SQLite. Replaying an intent succeeds when the path is already gone.
 - **Downloads** — Persist the retention deadline at publication. The default lifetime is 86,400 seconds. A download opens the file and checks the deadline before serving the body. Its open descriptor keeps the bytes readable during unlink. [Retention tests](tests/test_retention.py)
+- **Delivery hold** — Protect a pending or sending notification's result from expiry and deletion. At success or failure, give the owner a full window from delivery finish using the configured lifetime recorded at publication. Keep the original deadline if later. The same transaction reschedules cleanup.
 
 ## 4. Progress Tracking
 

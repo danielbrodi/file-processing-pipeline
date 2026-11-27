@@ -22,8 +22,7 @@ def lifetime():
 
 
 def available(job):
-    # M3 can extend this effective deadline in the delivery transaction.
-    return job["state"] == "COMPLETED" and now() < job["result_expires"]
+    return job["state"] == "COMPLETED" and (job["result_expires"] is None or now() < job["result_expires"])
 
 
 def schema(db):
@@ -62,9 +61,11 @@ def record(db, job_id, path, fmt, *, size=None, name=None, created=None):
 
 def schedule(db, file_id, at):
     uses = db.execute("""
-        SELECT MAX(j.state IN ('PENDING','PROCESSING')) AS active,
+        SELECT MAX(j.state IN ('PENDING','PROCESSING') OR
+                   (j.result_file = f.path AND d.state IN ('PENDING','SENDING'))) AS active,
                MAX(CASE WHEN j.result_file = f.path THEN j.result_expires END) AS deadline
         FROM job_files u JOIN jobs j ON j.id = u.job_id JOIN files f ON f.id = u.file_id
+        LEFT JOIN deliveries d ON d.job_id = j.id
         WHERE u.file_id = ?
     """, (file_id,)).fetchone()
     due = uses["deadline"] if uses["deadline"] is not None else at

@@ -4,28 +4,45 @@ import os
 import signal
 import sys
 
-from pipeline import worker
+from pipeline import store, worker
 
 
-def pause_once(source, output, input_format, output_format, params):
+def pause_once(source, output, input_format, output_format, params, progress):
     if params is not None:  # Allow a preceding transform to complete.
-        return original_write(source, output, input_format, output_format, params)
+        return original_write(source, output, input_format, output_format, params, progress)
     worker.write_records = original_write
     if sys.argv[1] == "after-claim":
         os.kill(os.getpid(), signal.SIGSTOP)
-    original_write(source, output, input_format, output_format, params)
+    original_write(source, output, input_format, output_format, params, progress)
     if sys.argv[1] == "after-write":
         os.kill(os.getpid(), signal.SIGSTOP)
 
 
-def pause_validation(source, input_format):
+def pause_validation(source, input_format, progress):
     os.kill(os.getpid(), signal.SIGSTOP)
-    return original_validate(source, input_format)
+    return original_validate(source, input_format, progress)
 
 
-def pause_after_gzip(source, output):
-    original_gzip(source, output)
+def pause_after_gzip(source, output, progress):
+    original_gzip(source, output, progress)
     os.kill(os.getpid(), signal.SIGSTOP)
+
+
+class PauseDuringWork(worker.AttemptProgress):
+    """Schedule checkpoints by real byte counts so host speed cannot move the stop."""
+    def __init__(self, step):
+        super().__init__(step, clock=lambda: self.processed / 65536)
+        self.paused = False
+
+    def checkpoint(self, count=0):
+        try:
+            super().checkpoint(count)
+        except store.InactiveAttempt:
+            (store.DATA / "bytes-at-stop").write_text(str(self.processed))
+            raise
+        if not self.paused and self.reported and self.reported < 99:
+            self.paused = True
+            os.kill(os.getpid(), signal.SIGSTOP)
 
 
 if __name__ == "__main__":
@@ -37,4 +54,6 @@ if __name__ == "__main__":
     if sys.argv[1] == "after-gzip-write":
         original_gzip = worker.archives.compress_gzip
         worker.archives.compress_gzip = pause_after_gzip
+    if sys.argv[1] == "during-work":
+        worker.AttemptProgress = PauseDuringWork
     worker.run()

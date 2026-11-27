@@ -16,6 +16,7 @@ services:
     command: ["python", "-m", "pipeline.worker"]
     environment:
       PIPELINE_MAX_EXPANDED_BYTES: ${PIPELINE_MAX_EXPANDED_BYTES:-100000000}
+      PIPELINE_MAX_STEP_ATTEMPTS: ${PIPELINE_MAX_STEP_ATTEMPTS:-2}
     restart: on-failure
     volumes:
       - data:/data

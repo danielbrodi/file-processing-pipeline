@@ -63,9 +63,21 @@ To validate before converting, use this JSON as the multipart `pipeline` field w
 
 The API checks the header before acceptance. The worker validates the entire CSV and passes the saved file to conversion. Poll the same status URL for the ordered `steps` array. Its zero-based `current_step_index` is `0` during validation, `1` during conversion, and `null` whenever no step is running. Each entry includes the submitted step and parameters, state, attempts, and error. For a one-step job the legacy `step` field equals `steps[0]`.
 
-If validation fails, its entry gives the reason and conversion is `SKIPPED` with zero attempts. An interrupted step gets one retry. The result endpoint returns `409` until a completed job publishes its JSON.
+If validation fails, its entry gives the reason and conversion is `SKIPPED` with zero attempts. Set `PIPELINE_MAX_STEP_ATTEMPTS` in the Compose environment to configure interruption recovery. The positive integer limit includes the first attempt and defaults to 2. Recreate the worker to apply it. Invalid data and handled write failures end the job immediately. The result endpoint returns `409` until a completed job publishes its output.
 
 Missing or invalid keys receive `401`. A valid key for a different owner receives the same `404` as an unknown job ID, including when the file is ready.
+
+## Cancel a job and read progress
+
+Send a POST to the job's cancellation endpoint with the owner's key.
+
+```sh
+curl -sS -X POST -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8000/jobs/JOB_ID/cancel
+```
+
+For a queued or running job this returns `200` with the terminal `CANCELLED` status. Repeating it returns the same status. Completed steps retain their outputs and timings. The active step becomes `SKIPPED` with its attempts and last measured percentage. Unstarted steps become `SKIPPED` with zero attempts. The current index, error and result URL are null, and downloading returns `409`. If publication or failure commits first, cancellation returns `409` and the original outcome stands.
+
+Poll `GET /jobs/JOB_ID` for UTC `created_at`, `started_at`, `finished_at`, `duration_ms` and the job's `error`. Each step has its latest attempt's start, finish, duration and `progress_percent`. Duration runs from start to finish, or to the time of polling for active work. Unknown times and durations are null. A retry starts a fresh measurement. CSV, JSON and gzip measure input bytes read, including parser read-ahead. ZIP measures member bytes written against its declared expanded size. Percentages are null until measurable, at most 99 during processing, and 100 on committed success. Intermediate percentages can update once per second. Fast steps can finish between polls.
 
 ## Transform JSON and download CSV
 

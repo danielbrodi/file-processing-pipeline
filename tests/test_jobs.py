@@ -5,7 +5,7 @@ import signal
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import httpx
 import pytest
@@ -131,15 +131,15 @@ def test_disk_full_during_conversion(service, monkeypatch):
     monkeypatch.setattr(worker.store, "DATA", service.data)
     fail = worker.store.fail
 
-    def fail_during_write(source, output, input_format, output_format, params):
+    def fail_during_write(source, output, input_format, output_format, params, progress):
         assert output == partial
         output.write_bytes(b'[{"sku":')
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    def fail_after_cleanup(db, job_id, position, error):
+    def fail_after_cleanup(db, job_id, position, attempt, error):
         if partial.exists():
             raise sqlite3.OperationalError("Failure update attempted while partial output still exists")
-        fail(db, job_id, position, error)
+        fail(db, job_id, position, attempt, error)
 
     monkeypatch.setattr(worker, "write_records", fail_during_write)
     monkeypatch.setattr(worker.store, "fail", fail_after_cleanup)
@@ -233,7 +233,8 @@ def test_rejected_uploads(service):
 
 
 def step_status(definition, state, attempts, error=None):
-    return {**definition, "state": state, "attempts": attempts, "error": error}
+    return {**definition, "state": state, "attempts": attempts, "error": error,
+            "started_at": ANY, "finished_at": ANY, "duration_ms": ANY, "progress_percent": ANY}
 
 
 def stored_steps(data, job_id):
@@ -347,6 +348,7 @@ def test_validate_then_convert_reports_ordered_status(service):
     service.wait_stopped(worker)
     assert service.client.get(url).raise_for_status().json() == {
         "id": job_id, "state": "PROCESSING", "current_step_index": 1, "result_url": None,
+        "created_at": ANY, "started_at": ANY, "finished_at": None, "duration_ms": ANY, "error": None,
         "steps": [step_status(VALIDATE, "COMPLETED", 1), step_status(CONVERT, "RUNNING", 1)],
     }
     assert service.client.get(f"{url}/result").status_code == 409
@@ -437,6 +439,8 @@ def test_migrated_jobs_preserve_status_and_owner_download(service, api_keys):
     with closing(sqlite3.connect(service.data / "jobs.sqlite3")) as db, db:
         db.execute("ALTER TABLE jobs DROP COLUMN input_format")
         db.execute("ALTER TABLE jobs DROP COLUMN result_format")
+        db.execute("ALTER TABLE jobs DROP COLUMN started_at")
+        db.execute("ALTER TABLE jobs DROP COLUMN finished_at")
         db.execute("DROP TABLE steps")
         db.execute("""
             CREATE TABLE steps (
@@ -471,11 +475,39 @@ def test_migrated_jobs_preserve_status_and_owner_download(service, api_keys):
         status = service.client.get(url).raise_for_status().json()
         assert status["state"] == state
         assert status["steps"] == [status["step"]] == [step_status(CONVERT, state, 2, error)]
+        assert status["step"]["progress_percent"] == (100 if state == "COMPLETED" else None)
+        assert status["started_at"] is status["finished_at"] is status["duration_ms"] is None
+        assert status["error"] == error
         assert status["current_step_index"] is None
         for endpoint in (url, f"{url}/result"):
             assert service.client.get(endpoint, headers={"Authorization": f"Bearer {api_keys['owner-b']}"}).status_code == 404
     assert service.client.get("/jobs/old-ok/result").raise_for_status().content == content
     assert service.client.get("/jobs/old-fail/result").status_code == 409
+
+
+def test_upgrade_derives_only_known_job_times(service, monkeypatch):
+    from pipeline import store
+
+    normal, retried = submit(service.client), submit(service.client)
+    worker = service.worker()
+    for url in (normal, retried):
+        service.wait_state(url, "COMPLETED")
+    worker.terminate()
+    worker.wait(timeout=10)
+    monkeypatch.setattr(store, "DATA", service.data)
+    with store.database() as db:
+        db.execute("ALTER TABLE jobs DROP COLUMN started_at")
+        db.execute("ALTER TABLE jobs DROP COLUMN finished_at")
+        db.execute("ALTER TABLE steps DROP COLUMN progress_percent")
+        db.execute("UPDATE steps SET attempts = 2 WHERE job_id = ?", (retried.split("/")[-1],))
+    store.initialize()
+    for url in (normal, retried):
+        status = service.client.get(url).raise_for_status().json()
+        step = status["step"]
+        assert status["started_at"] == (step["started_at"] if url == normal else None)
+        assert status["finished_at"] == step["finished_at"] and step["finished_at"] is not None
+        assert status["duration_ms"] == (step["duration_ms"] if url == normal else None)
+        assert step["progress_percent"] == 100
 
 
 @pytest.mark.parametrize("version", ["2.1", "2.2"])
@@ -498,7 +530,9 @@ def test_upgrade_recovers_running_conversion_from_ordered_steps(service, monkeyp
         else:
             for column in ("input_file", "output_file", "started_at", "finished_at"):
                 db.execute(f"ALTER TABLE steps DROP COLUMN {column}")
-        for column in ("input_format", "output_format"):
+        db.execute("ALTER TABLE jobs DROP COLUMN started_at")
+        db.execute("ALTER TABLE jobs DROP COLUMN finished_at")
+        for column in ("input_format", "output_format", "progress_percent"):
             db.execute(f"ALTER TABLE steps DROP COLUMN {column}")
         db.execute("ALTER TABLE jobs DROP COLUMN input_format")
         db.execute("ALTER TABLE jobs DROP COLUMN result_format")
@@ -526,6 +560,8 @@ def test_upgrade_recovers_running_conversion_from_ordered_steps(service, monkeyp
         assert (validation["started_at"], validation["finished_at"], conversion["started_at"]) == (old_start, old_handoff, old_handoff)
     status = service.client.get(url).raise_for_status().json()
     assert status["steps"] == [step_status(VALIDATE, "COMPLETED", 1), step_status(CONVERT, "RUNNING", 1)]
+    assert status["started_at"] == (old_start if version == "2.2" else None)
+    assert status["steps"][0]["progress_percent"] == 100 and status["steps"][1]["progress_percent"] is None
 
     service.worker()
     done = service.wait_state(url, "COMPLETED")

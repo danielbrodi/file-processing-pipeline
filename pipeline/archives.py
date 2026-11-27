@@ -2,26 +2,15 @@
 
 import gzip
 import os
-import shutil
 import stat
 import zipfile
 from pathlib import PureWindowsPath
 
 from pipeline.conversion import check_csv, check_json, sync_directory
+from pipeline.progress import open_input
 
 CHUNK_BYTES = 64 * 1024
 MAX_CATALOG_BYTES = 64 * 1024
-
-
-def expanded_limit():
-    raw = os.environ.get("PIPELINE_MAX_EXPANDED_BYTES", "100000000")
-    try:
-        limit = int(raw)
-    except ValueError:
-        raise ValueError("PIPELINE_MAX_EXPANDED_BYTES must be a positive integer") from None
-    if limit <= 0:
-        raise ValueError("PIPELINE_MAX_EXPANDED_BYTES must be a positive integer")
-    return limit
 
 
 def check_zip_signature(path):
@@ -30,10 +19,11 @@ def check_zip_signature(path):
             raise ValueError("Expected a ZIP archive")
 
 
-def compress_gzip(source, destination):
-    with source.open("rb") as data, destination.open("xb") as output:
+def compress_gzip(source, destination, progress=None):
+    with open_input(source, progress) as data, destination.open("xb") as output:
         with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as compressed:
-            shutil.copyfileobj(data, compressed, length=CHUNK_BYTES)
+            while chunk := data.read(CHUNK_BYTES):
+                compressed.write(chunk)
         output.flush()
         os.fsync(output.fileno())
     sync_directory(destination.parent)
@@ -83,25 +73,29 @@ def data_member(archive, output_format):
     return selected
 
 
-def extract_zip(source, destination, output_format, limit):
+def extract_zip(source, destination, output_format, limit, progress=None):
     with source.open("rb") as raw:
         count = check_catalog(raw)
         with zipfile.ZipFile(raw) as archive:
             if len(archive.infolist()) != count:
                 raise ValueError("Invalid ZIP member count")
             member = data_member(archive, output_format)
+            if progress is not None:
+                progress.total = member.file_size
             written = 0
             with archive.open(member) as data, destination.open("xb") as output:
                 while chunk := data.read(min(CHUNK_BYTES, limit - written + 1)):
                     if written + len(chunk) > limit:
                         raise ValueError(f"ZIP expansion exceeds {limit} bytes")
                     written += output.write(chunk)
+                    if progress is not None:
+                        progress.checkpoint(len(chunk))
                 if written != member.file_size:
                     raise ValueError("Truncated ZIP member")
                 output.flush()
                 os.fsync(output.fileno())
     if output_format == "csv":
-        check_csv(destination)
+        check_csv(destination, progress)
     else:
-        check_json(destination)
+        check_json(destination, progress)
     sync_directory(destination.parent)

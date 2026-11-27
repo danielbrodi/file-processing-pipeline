@@ -4,8 +4,8 @@ The [project brief](project-brief.md) defines the product. The [decision record]
 
 | Component | Responsibility |
 | --- | --- |
-| FastAPI process | Authenticate requests, check the pipeline and CSV header or JSON array opening, enqueue jobs, and serve the committed result format to the owner. |
-| Worker process | Hold the single-worker lock, claim a job, run its ordered validation, transform, and conversion steps, and publish the final file. |
+| FastAPI process | Authenticate requests, check the pipeline and the input's CSV header, JSON array opening, or ZIP signature, enqueue jobs, and serve the committed result format to the owner. |
+| Worker process | Hold the single-worker lock, claim a job, run ordered archive and record steps, and publish the final file. |
 | SQLite | Store the owner, input reference, ordered step definitions, states, attempts, validation metadata, errors, and published result reference. A pending job is available work. |
 | Shared local Docker volume | Hold the SQLite database, worker lock, uploaded inputs, and per-attempt outputs across container restarts. |
 
@@ -24,6 +24,8 @@ The [worker](../pipeline/worker.py) takes a Linux process lock on the shared vol
 Successful validation passes through its input path and format and records byte size and finish time. A transform writes a new file in its input format. Conversion writes the requested output format. Each new file includes the job, step position, and attempt in its name. After file and directory sync, the worker commits the output path and format together. That transaction claims the successor with the same path and format, or publishes the final pair on the job. The download endpoint derives the attachment name and media type from the published format.
 
 Schema initialization backfills formats for pre-2.3 volumes. Known inputs and validated outputs were CSV and published conversions were JSON. Null references keep a null format. Existing paths and timestamps are preserved. A restarted worker uses both values from its saved claim.
+
+Archive steps reuse this handoff. Extraction records a CSV or JSON path within a service-owned job directory. Gzip closes its writer to emit the trailer before syncing and publishing `csv.gz` or `json.gz`. A subsequent worker reads the committed path and format, including the job subdirectory. [Archive steps](../pipeline/archives.py) · [Recovery tests](../tests/test_archives.py)
 
 A crash during processing leaves the client seeing `PROCESSING` without a result link. The replacement acquires the released lock and retries the running step. If the retry also dies, the next worker records terminal failure and skips later pending steps. The [crash tests](../tests/test_jobs.py) kill conversion at entry and after writing JSON and verify that validation's entire row survives recovery. The [transform tests](../tests/test_transforms.py) interrupt JSON-to-CSV conversion and verify that the replacement publishes CSV from the saved JSON intermediate.
 

@@ -31,14 +31,20 @@ def checked_steps(definition, input_format):
     if not isinstance(definition, dict) or definition.keys() != {"pipeline"}:
         raise ValueError("Expected a pipeline field")
     steps = definition["pipeline"]
-    if not isinstance(steps, list) or not 1 <= len(steps) <= 3:
-        raise ValueError("Expected one to three steps")
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 5:
+        raise ValueError("Expected one to five steps")
     names = []
     for step in steps:
         if not isinstance(step, dict) or step.keys() != {"step", "params"} or not isinstance(step["params"], dict):
             raise ValueError("Each step requires a name and params")
         name, params = step["step"], step["params"]
-        if name == "validate":
+        if input_format == "zip":
+            if name != "decompress" or params not in (
+                {"algorithm": "zip", "output_format": "csv"}, {"algorithm": "zip", "output_format": "json"}
+            ):
+                raise ValueError("ZIP requires a leading decompress step with algorithm zip and output_format csv or json")
+            input_format = params["output_format"]
+        elif name == "validate":
             if params != {"expected_type": input_format}:
                 raise ValueError(f"validate requires expected_type {input_format}")
         elif name == "transform":
@@ -47,12 +53,16 @@ def checked_steps(definition, input_format):
             destination = "json" if input_format == "csv" else "csv"
             if params != {"output_format": destination}:
                 raise ValueError(f"convert requires output_format {destination}")
+            input_format = destination
+        elif name == "compress":
+            if params != {"algorithm": "gzip"}:
+                raise ValueError("compress requires algorithm gzip")
         else:
             raise ValueError(f"Unsupported step or params for {input_format} input")
         names.append(name)
-    ordered = [name for name in ("validate", "transform", "convert") if name in names]
+    ordered = [name for name in ("decompress", "validate", "transform", "convert", "compress") if name in names]
     if names == ["validate"] or names != ordered:
-        raise ValueError("Expected optional validate, optional transform, then convert or a terminal transform")
+        raise ValueError("Expected steps in order: decompress, validate, transform, convert, compress")
     return steps
 
 

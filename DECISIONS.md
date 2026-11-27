@@ -4,6 +4,7 @@
 
 - **Approach chosen** — Count incoming CSV or JSON bytes while writing multipart chunks directly to a temporary file. The file limit is 100,000,000 bytes and the pipeline field limit is 64 KiB. The worker reads CSV logical records or JSON parser events. It builds one flat JSON object at a time and rejects nested data at its opening token. Exact decimal parsing and encoding preserve numeric values through filtering, intermediate JSON, persisted parameters, and status.
 - **Why** — Receiving a fully parsed upload would allow temporary spooling before the handler could enforce the file limit. Incremental parsing enforces it during receipt and avoids a second full-size disk copy.
+- **Archives** — Gzip and ZIP member data use 64 KiB copy chunks. The worker checks the ZIP catalog size before opening it because Python's ZIP reader builds its member list during construction. The catalog limit is 64 KiB, and the separate configurable extraction limit counts bytes written. A 176,366-byte Python ZIP expanded to 64,000,006 CSV bytes with 22.3 MiB worker peak RSS on the Linux test container. CSV header validation can require more memory for wider headers. [Archive implementation](pipeline/archives.py) · [Integration tests](tests/test_archives.py)
 - **Memory usage** — Upload buffers depend on incoming chunk size. The JSON parser reads 64 KiB chunks. Peak usage also depends on the largest token, record, CSV header, and encoded output record. In a Linux Compose run, 100,000 JSON records (99,900,001 bytes) used 51.4 MiB API and 20.8 MiB worker peak RSS. The 100,000,000-byte CSV fixture used 51.1 MiB API and 20.7 MiB worker peak RSS. Both fixtures have roughly 1 KB records. A single much wider record can require more memory. [JSON measurement](tests/test_transforms.py) · [CSV measurement](tests/test_jobs.py)
 
 ## 2. Step Failure Strategy
@@ -16,7 +17,7 @@
 
 - **Approach chosen** — Open. How does cleanup find expired files and recover after a crash?
 - **Input files** — Open. When can the original upload be removed?
-- **Intermediate files** — On a handled conversion error, remove the current attempt's unpublished output before updating SQLite. The partial file may occupy space needed by the failure transaction on the shared volume. Cleanup of completed intermediates and files left by a process crash remains open.
+- **Intermediate files** — On a handled write, format, or expansion-limit error, remove the current attempt's unpublished output before updating SQLite. The partial file may occupy space needed by the failure transaction on the shared volume. Cleanup of completed intermediates and files left by a process crash remains open.
 - **Output files** — Open. How is the retention period configured, and when is the final result deleted?
 
 ## 4. Progress Tracking

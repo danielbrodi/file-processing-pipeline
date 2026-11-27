@@ -91,13 +91,34 @@ def initialize():
                     ORDER BY position DESC LIMIT 1
                 ) WHERE state IN ('COMPLETED', 'FAILED')
             """)
-        db.execute("""CREATE TABLE IF NOT EXISTS deliveries (
-            job_id TEXT PRIMARY KEY, position INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
-            state TEXT NOT NULL DEFAULT 'PENDING', retention_seconds INTEGER NOT NULL,
-            FOREIGN KEY(job_id,position) REFERENCES steps(job_id,position))""")
-        db.execute("CREATE INDEX IF NOT EXISTS delivery_queue ON deliveries(state)")
+        initialize_deliveries(db)
         retention.schema(db)
     retention.migrate(database, DATA)
+
+
+def initialize_deliveries(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS deliveries (
+        job_id TEXT PRIMARY KEY, position INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL DEFAULT 'PENDING', retention_seconds INTEGER NOT NULL,
+        max_attempts INTEGER NOT NULL, next_attempt_at REAL,
+        FOREIGN KEY(job_id,position) REFERENCES steps(job_id,position))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS delivery_attempts (
+        event_id TEXT NOT NULL REFERENCES deliveries(event_id), attempt INTEGER NOT NULL,
+        started_at TEXT NOT NULL, finished_at TEXT, outcome TEXT, error TEXT,
+        PRIMARY KEY(event_id,attempt))""")
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(deliveries)")}
+    if "max_attempts" not in columns:
+        # Events already published under 3.1 retain their original single claim.
+        db.execute("ALTER TABLE deliveries ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 1")
+        db.execute("ALTER TABLE deliveries ADD COLUMN next_attempt_at REAL")
+        db.execute("UPDATE deliveries SET next_attempt_at = ? WHERE state = 'PENDING'", (retention.now(),))
+        db.execute("""INSERT INTO delivery_attempts(event_id,attempt,started_at,finished_at,outcome,error)
+            SELECT d.event_id,s.attempts,s.started_at,s.finished_at,
+                   CASE WHEN d.state != 'SENDING' THEN d.state END,s.error
+            FROM deliveries d JOIN steps s USING(job_id,position) WHERE s.attempts > 0""")
+    db.execute("CREATE INDEX IF NOT EXISTS delivery_queue ON deliveries(state)")
+    db.execute("""CREATE INDEX IF NOT EXISTS due_deliveries ON deliveries(next_attempt_at)
+                  WHERE next_attempt_at IS NOT NULL""")
 
 
 def migrate_step_files(db, columns):
@@ -171,13 +192,16 @@ def lookup(job_id, owner_id):
             SELECT position, definition, state, attempts, error, started_at, finished_at, progress_percent FROM steps
             WHERE job_id = ? ORDER BY position
         """, (job_id,)).fetchall()
-        delivery = db.execute("SELECT event_id,state,position FROM deliveries WHERE job_id = ?", (job_id,)).fetchone()
+        delivery = db.execute("SELECT * FROM deliveries WHERE job_id = ?", (job_id,)).fetchone()
         result = {**job, "steps": steps}
         if delivery:
             notify = steps[delivery["position"]]
+            due = delivery["next_attempt_at"]
             result["delivery"] = {"event_id": delivery["event_id"], "state": delivery["state"],
+                                  "max_attempts": delivery["max_attempts"],
+                                  "next_attempt_at": datetime.fromtimestamp(due, UTC).isoformat() if due is not None else None,
                                   "attempts": notify["attempts"], "error": notify["error"]}
-            if delivery["state"] in ("PENDING", "SENDING"):
+            if delivery["state"] in ("PENDING", "SENDING", "RETRY_WAIT"):
                 result["result_expires"] = None
         return result
 
@@ -288,7 +312,7 @@ def claim(max_attempts=2):
     return claimed
 
 
-def complete_step(step, output_file, output_format, validated_bytes=None, output_bytes=None):
+def complete_step(step, output_file, output_format, webhook_attempts, validated_bytes=None, output_bytes=None):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         publication_time = retention.now()
@@ -310,8 +334,9 @@ def complete_step(step, output_file, output_format, validated_bytes=None, output
             return start_step(db, step.job_id, next_position, handoff_at)
         lifetime = retention.lifetime()
         if successor:
-            db.execute("INSERT INTO deliveries(job_id,position,event_id,retention_seconds) VALUES (?,?,?,?)",
-                       (step.job_id, next_position, uuid4().hex, lifetime))
+            db.execute("""INSERT INTO deliveries(job_id,position,event_id,retention_seconds,max_attempts,next_attempt_at)
+                          VALUES (?,?,?,?,?,?)""",
+                       (step.job_id, next_position, uuid4().hex, lifetime, webhook_attempts, publication_time))
         db.execute("""UPDATE jobs SET state = 'COMPLETED', result_file = ?, result_format = ?,
                    finished_at = ?, result_expires = ? WHERE id = ?""",
                    (output_file, output_format, handoff_at, publication_time + lifetime, step.job_id))

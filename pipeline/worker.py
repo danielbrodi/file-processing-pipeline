@@ -33,7 +33,7 @@ def run_file_step(step, source, output, output_format, expanded_limit, progress)
         write_records(source, output, step.input_format, output_format, params, progress)
 
 
-def process(step, expanded_limit):
+def process(step, expanded_limit, webhook_attempts):
     fields = {"position": step.position, "step": step.name, "attempt": step.attempt}
     log_event("step_started" if step.attempt == 1 else "step_retried", step.job_id, **fields)
     source = store.DATA / step.input_file
@@ -53,7 +53,7 @@ def process(step, expanded_limit):
             log_event("step_failed", step.job_id, **fields)
             return None
 
-        successor = store.complete_step(step, output_file, output_format, size, output_bytes)
+        successor = store.complete_step(step, output_file, output_format, webhook_attempts, size, output_bytes)
     except store.InactiveAttempt:
         if output is not None:
             output.unlink(missing_ok=True)
@@ -66,6 +66,9 @@ def process(step, expanded_limit):
 def run():
     expanded_limit = positive_setting("PIPELINE_MAX_EXPANDED_BYTES", 100_000_000)
     max_attempts = positive_setting("PIPELINE_MAX_STEP_ATTEMPTS", 2)
+    webhook_attempts = positive_setting("PIPELINE_MAX_WEBHOOK_ATTEMPTS", 3)
+    if webhook_attempts > 2**63 - 1:
+        raise ValueError("PIPELINE_MAX_WEBHOOK_ATTEMPTS exceeds the SQLite integer range")
     store.initialize()
     with (store.DATA / "worker.lock").open("a") as lock:
         # A standby blocks here. Process exit releases the kernel lock even on SIGKILL.
@@ -80,7 +83,7 @@ def run():
             if step is None:
                 time.sleep(0.2)
             while step is not None:
-                step = process(step, expanded_limit)
+                step = process(step, expanded_limit, webhook_attempts)
 
 
 if __name__ == "__main__":

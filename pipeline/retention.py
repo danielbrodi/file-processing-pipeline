@@ -62,7 +62,7 @@ def record(db, job_id, path, fmt, *, size=None, name=None, created=None):
 def schedule(db, file_id, at):
     uses = db.execute("""
         SELECT MAX(j.state IN ('PENDING','PROCESSING') OR
-                   (j.result_file = f.path AND d.state IN ('PENDING','SENDING'))) AS active,
+                   (j.result_file = f.path AND d.state IN ('PENDING','SENDING','RETRY_WAIT'))) AS active,
                MAX(CASE WHEN j.result_file = f.path THEN j.result_expires END) AS deadline
         FROM job_files u JOIN jobs j ON j.id = u.job_id JOIN files f ON f.id = u.file_id
         LEFT JOIN deliveries d ON d.job_id = j.id

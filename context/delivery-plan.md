@@ -1,15 +1,15 @@
 # Delivery plan
 
-The [project brief](project-brief.md#delivery-milestones) gives the release criteria. The slices below are a recommended implementation and review order. The status examples and parameter names illustrate proposed API shapes. The owner-access, compatibility, processing, and delivery behaviors described below are planning decisions for the release.
+The slices below preserve the implementation order and acceptance criteria for milestones 2 and 3. Both milestones are implemented. The README provides the runnable release workflow and the decisions record gives the measured resource usage. [Project brief](project-brief.md#delivery-milestones) · [Five-step demo](../README.md#five-step-contacts-demo) · [Measurements](../DECISIONS.md#1-large-file-handling)
 
 ## Starting point
 
-Milestone 1 accepts an authenticated multipart CSV upload and one `convert` step. Before returning `202`, it saves the input and commits the owner, job, and step in SQLite. One worker claims jobs and writes a new file for each attempt. Status exposes a single `step`. Downloads currently use a JSON filename and media type. Keep the existing ownership, two-client queueing, crash recovery, disk-full, and upload-limit tests passing throughout. [Architecture](architecture.md) · [API](../pipeline/api.py) · [SQLite store](../pipeline/store.py) · [Integration tests](../tests/test_jobs.py)
+Milestone 1 accepted an authenticated multipart CSV upload and one `convert` step. Before returning `202`, it saved the input and committed the owner, job, and step in SQLite. One worker claimed jobs and wrote a new file per attempt. Status exposed a single `step` and every download was JSON. The release retains this client workflow and its ownership, two-client queueing, crash recovery, disk-full, and upload-limit tests. [Architecture](architecture.md) · [Integration tests](../tests/test_jobs.py)
 
-| Setting | Release requirement | Proposed initial default |
+| Setting | Release requirement | Implemented default |
 | --- | --- | --- |
 | ZIP expansion | Enforce a configurable limit on bytes actually extracted. The upload limit remains 100,000,000 file bytes. | 100 MB expanded (100,000,000 bytes) |
-| Result lifetime | Configure retention for completed results and keep them downloadable throughout notification retries. | 24 hours after publication, extended if needed for delivery |
+| Result lifetime | Configure retention for completed results and keep them downloadable throughout notification retries. | 24 hours after publication, with a full saved retention window after terminal delivery |
 | Webhook attempts | Bound retries with backoff and make the attempt limit configurable. Count the first send. | Three total attempts |
 
 ## Milestone 2 — File processing and chaining
@@ -45,7 +45,7 @@ Depends on 2.1. Record each step's input reference, attempt, and start time. Wri
 
 Depends on 2.2. Extend upload admission to actual JSON files and persist the output format so downloads carry the correct metadata. Process JSON arrays of flat records incrementally. Support field selection, equality filtering, and uppercase, lowercase, and trim on strings in CSV and JSON. A missing requested field or an incompatible value fails the step with the field and operation in its error.
 
-**Review before implementation.** Send `products.json` as the multipart `file` and the following JSON as the `pipeline` field. These parameter names and the proposed order (filter, apply string operations in order, then select fields) are for Daniel to review before 2.3.
+**Implemented parameter order.** Send `products.json` as the multipart `file` and the following JSON as the `pipeline` field. The worker filters, applies string operations in list order, then selects fields.
 
 ```json
 {
@@ -60,7 +60,7 @@ Depends on 2.2. Extend upload admission to actual JSON files and persist the out
 }
 ```
 
-**Accept when** authenticated `POST /jobs` receives an actual JSON array with a tea record (`sku` is `"0017"`, `label` is `" green "`) and a nonmatching record. Poll the returned ID and download the result. Check the `Content-Disposition` filename (proposed `<job-id>.csv`), `Content-Type: text/csv`, and parsed CSV headers and values: one row with `0017` and `GREEN`. Exercise selection, filtering, and all three string operations on CSV and JSON, including quoted commas and newlines. Cover missing fields, a string operation on a numeric value, and nested JSON outside the supported flat shape.
+**Accept when** authenticated `POST /jobs` receives an actual JSON array with a tea record (`sku` is `"0017"`, `label` is `" green "`) and a nonmatching record. Poll the returned ID and download the result. Check the `Content-Disposition` filename (`<job-id>.csv`), `Content-Type: text/csv`, and parsed CSV headers and values: one row with `0017` and `GREEN`. Exercise selection, filtering, and all three string operations on CSV and JSON, including quoted commas and newlines. Cover missing fields, a string operation on a numeric value, and nested JSON outside the supported flat shape.
 
 ### 2.4 Gzip, ZIP, and the four-step acceptance run
 
@@ -68,7 +68,7 @@ Depends on 2.3 and its format-aware upload and download paths. Stream gzip outpu
 
 **Accept when both public API paths pass:**
 
-- Upload a contacts CSV through `POST /jobs` with the first four steps from the [documented pipeline](project-brief.md#example-pipeline-definition). Include multiple rows and an extra column. Download the gzip result, verify its attachment filename (proposed `<job-id>.json.gz`) and `application/gzip` media type, decompress it, and compare all records and values with the expected `name` and `email` pairs.
+- Upload a contacts CSV through `POST /jobs` with the first four steps from the [documented pipeline](project-brief.md#example-pipeline-definition). Include multiple rows and an extra column. Download the gzip result, verify its attachment filename (`<job-id>.json.gz`) and `application/gzip` media type, decompress it, and compare all records and values with the expected `name` and `email` pairs.
 - Upload ZIP bytes through `POST /jobs` with an extraction step. Download the extracted CSV and verify its attachment filename, `text/csv` media type, and contents against the archived fixture. Reject an ambiguous multi-file archive. With a small configured expansion limit, upload an archive whose compressed size fits but whose extracted bytes cross the limit during writing. Verify the step fails and its partial file is unavailable.
 
 ### 2.5 Cancellation and progress
@@ -93,11 +93,11 @@ Depends on the 2.4 file pipeline and 2.6 retention tracking. In one SQLite trans
 
 ### 3.2 Retry delivery and expose its outcome
 
-Depends on 3.1. Persist delivery attempts, errors, and the next send time. Retry connection failures, timeouts, `429`, and `5xx` with bounded backoff. Reuse the event ID on every attempt, including after restart. Hold the result available through the entire retry window even when ordinary retention would expire sooner. Proposed response handling treats `2xx` as acknowledgment and other `4xx` as terminal.
+Depends on 3.1. Persist delivery attempts, errors, and the next send time. Retry connection failures, timeouts, `429`, and `5xx` with bounded backoff. Reuse the event ID on every attempt, including after restart. Hold the result available through the entire retry window even when ordinary retention would expire sooner. The dispatcher treats `2xx` as acknowledgment, and redirects and other `4xx` as terminal.
 
 **Accept when** a receiver records an event then closes the connection before replying. On retry it sees the same event ID and can deduplicate the effect. Test retryable responses, a terminal rejection, success on retry, and exhaustion. Advance the clock past ordinary expiry while a retry is pending and download as the owner. Across retries, file-step attempt counts stay unchanged.
 
-Example owner status after a `convert → notify` job publishes its JSON and delivery exhausts the proposed three-attempt budget. The owner sees `200` on both status and result. The failed step identifies the operation that needs attention.
+Selected owner status fields after a `convert → notify` job publishes its JSON and delivery exhausts the default three-attempt budget. The owner sees `200` on both status and result during the retention window.
 
 ```json
 {
@@ -106,10 +106,10 @@ Example owner status after a `convert → notify` job publishes its JSON and del
   "current_step_index": null,
   "steps": [
     {"step":"convert","params":{"output_format":"json"},"state":"COMPLETED","attempts":1,"error":null},
-    {"step":"notify","params":{"webhook_url":"https://partner.example/events"},"state":"FAILED","attempts":3,"error":"HTTP 503 on final attempt"}
+    {"step":"notify","params":{"webhook_url":"https://partner.example/events"},"state":"FAILED","attempts":3,"error":"HTTP 503"}
   ],
   "result_url": "/jobs/job-23/result",
-  "delivery": {"event_id":"evt-23","state":"EXHAUSTED","attempts":3,"error":"HTTP 503 on final attempt"}
+  "delivery": {"event_id":"evt-23","state":"EXHAUSTED","attempts":3,"max_attempts":3,"next_attempt_at":null,"error":"HTTP 503"}
 }
 ```
 

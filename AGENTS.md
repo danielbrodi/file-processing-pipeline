@@ -4,6 +4,14 @@
 
 Read the [project brief](context/project-brief.md) for the product goals, constraints, and release criteria. Consult [design decisions](DECISIONS.md) when working on file handling, step failures, cleanup, or progress tracking.
 
+Read the [architecture note](context/architecture.md) for the API, worker, and persistence boundaries.
+
+From the checkout root with Docker Compose and Linux containers:
+
+- [Configure the API key](README.md#run), then start the API and worker with `docker compose up --build -d`.
+- Run the isolated integration suite with `docker compose run --rm --build tests`.
+- Follow the [README example](README.md#submit-a-csv) to upload, poll, and download.
+
 ## Work with the developer
 
 - Propose the scope, actions, and checks. Get approval before carrying them out. Ask again if the scope changes.

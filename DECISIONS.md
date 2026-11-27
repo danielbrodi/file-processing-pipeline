@@ -2,15 +2,15 @@
 
 ## 1. Large File Handling
 
-- **Approach chosen** — Open. Which stages stream, buffer, or write intermediate data to disk?
-- **Why** — Open. What makes this approach suitable for the supported file formats?
-- **Memory usage** — Open. What bounds peak memory during upload and processing, and how will we verify it with a 100 MB file?
+- **Approach chosen** — Parse incoming multipart chunks and count the CSV bytes while writing directly to a temporary file on the volume. The file limit is 100,000,000 bytes. A pipeline form field can occupy up to 64 KiB. The worker reads one logical CSV record and writes one JSON object at a time.
+- **Why** — Receiving a fully parsed upload would allow temporary spooling before the handler could enforce the file limit. Incremental parsing enforces it during receipt and avoids a second full-size disk copy.
+- **Memory usage** — Upload buffers depend on incoming chunk size. CSV parsing retains the header and current logical record, including quoted multiline fields. JSON encoding temporarily holds one encoded record. Very wide records can therefore increase peak memory. The [100 MB integration test](tests/test_jobs.py) prints the API and worker process peak RSS for a file with roughly 1 KB records.
 
 ## 2. Step Failure Strategy
 
-- **Approach chosen** — Open. When should the worker retry, fail the job, or skip a failed step and continue?
-- **Why** — Open. When is it safe to repeat a step or pass its input to a later step?
-- **Partial progress** — Open. What can be reused if the worker crashes after writing an output but before recording completion?
+- **Approach chosen** — Fail invalid CSV immediately and expose the conversion error. Retry an interrupted conversion once from its saved input under the original ID. Persist the attempt count at claim time so a second interruption becomes a visible failure.
+- **Why** — CSV conversion writes only to an attempt-specific file. Repeating it costs processing time but requires no proof that abandoned output was complete. The single active worker's process lock releases on exit, so a slow conversion keeps its claim.
+- **Partial progress** — Publish only the result referenced by the transaction that completed the job and step. An interrupted attempt's JSON may remain on disk. The [crash tests](tests/test_jobs.py) exercise death immediately after claim and immediately before the completion transaction. Webhook failure and retry behavior remain open.
 
 ## 3. File Cleanup Strategy
 
@@ -21,7 +21,7 @@
 
 ## 4. Progress Tracking
 
-- **Approach chosen** — Open. What progress can each step measure?
+- **Approach chosen** — The first milestone exposes the conversion state and attempt count at claim and completion or failure. Within-step percentages remain open.
 - **Granularity** — Open. How often is progress recorded and made visible to clients?
 - **Trade-offs** — Open. What reporting overhead is acceptable for that level of visibility?
 

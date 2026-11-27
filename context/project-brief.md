@@ -8,7 +8,7 @@ The queue tracks work awaiting execution. A worker executes steps in order and p
 
 ## Processing steps
 
-The initial release must support chaining **at least four** of the following five step types.
+The initial release must support chaining **all five** step types. The first milestone delivers CSV-to-JSON conversion from upload through download.
 
 | Step | Behavior |
 | --- | --- |
@@ -71,4 +71,4 @@ First prove the path from upload to result download with a simple pipeline, then
 
 ## Open design choices
 
-The web framework, queue implementation, storage backend, initial step selection, and detailed retry and retention policies are open. Explain framework, queue, storage, and step selection in the PRs that introduce them. [Design decisions](../DECISIONS.md) covers large files, step failures, cleanup, progress tracking, and one retrospective.
+The [architecture note](architecture.md) describes the implemented milestone. Webhook failure behavior and retention policies remain open. Explain framework, queue, storage, and step choices in the PRs that introduce them. [Design decisions](../DECISIONS.md) covers large files, step failures, cleanup, progress tracking, and one retrospective.

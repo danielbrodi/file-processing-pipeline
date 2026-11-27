@@ -7,6 +7,7 @@ services:
       - "127.0.0.1:${PIPELINE_PORT:-8000}:8000"
     environment:
       - PIPELINE_API_KEYS
+      - PIPELINE_RESULT_RETENTION_SECONDS=${PIPELINE_RESULT_RETENTION_SECONDS:-86400}
     volumes:
       - data:/data
   worker:
@@ -17,6 +18,7 @@ services:
     environment:
       PIPELINE_MAX_EXPANDED_BYTES: ${PIPELINE_MAX_EXPANDED_BYTES:-100000000}
       PIPELINE_MAX_STEP_ATTEMPTS: ${PIPELINE_MAX_STEP_ATTEMPTS:-2}
+      PIPELINE_RESULT_RETENTION_SECONDS: ${PIPELINE_RESULT_RETENTION_SECONDS:-86400}
     restart: on-failure
     volumes:
       - data:/data

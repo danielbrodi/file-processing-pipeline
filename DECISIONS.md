@@ -15,10 +15,10 @@
 
 ## 3. File Cleanup Strategy
 
-- **Approach chosen** — Open. How does cleanup find expired files and recover after a crash?
-- **Input files** — Open. When can the original upload be removed?
-- **Intermediate files** — On a handled write, format, or expansion-limit error, remove the current attempt's unpublished output before updating SQLite. The partial file may occupy space needed by the failure transaction on the shared volume. Cleanup of completed intermediates and files left by a process crash remains open.
-- **Output files** — Open. How is the retention period configured, and when is the final result deleted?
+- **File identity** — SQLite keeps one file record per relative path, including the upload name when applicable, type, size, creation time and expiry. A job can use the same file as an input, a validation output and a published result. Any active job or retained result protects its copy.
+- **Inputs and attempts** — Reserve upload names before writing or renaming, and reserve generated outputs when claiming each attempt. Keep active jobs' files through recovery. A handled write failure still releases partial output before recording failure, which can free space for the SQLite update.
+- **Collection** — Terminal transitions schedule files for cleanup. The worker takes up to 32 indexed candidates per batch between jobs. It records a deletion intent, unlinks and syncs the parent directory, then acknowledges deletion in SQLite. Replaying an intent succeeds when the path is already gone.
+- **Downloads** — Persist the retention deadline at publication. The default lifetime is 86,400 seconds. A download opens the file and checks the deadline before serving the body. Its open descriptor keeps the bytes readable during unlink. [Retention tests](tests/test_retention.py)
 
 ## 4. Progress Tracking
 

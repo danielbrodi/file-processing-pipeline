@@ -53,6 +53,7 @@ def test_cancel_races_publication(service, cancel_first, monkeypatch):
     service.wait_stopped(worker)
     artifact = service.data / f"{job_id}.step-1.attempt-1.json"
     assert artifact.is_file() and client.get(url + "/result").status_code == 409
+    assert (service.data / f"{job_id}.csv").read_bytes() == CSV_A
     previous, running = client.get(url).json()["steps"]
     assert previous["progress_percent"] == 100
     if cancel_first:
@@ -83,7 +84,7 @@ def test_cancel_races_publication(service, cancel_first, monkeypatch):
     assert utc(status["started_at"]) == utc(previous["started_at"])
     elapsed = utc(status["finished_at"]) - utc(status["started_at"])
     assert status["duration_ms"] == elapsed // timedelta(milliseconds=1)
-    assert (service.data / f"{job_id}.csv").read_bytes() == CSV_A
+    until(lambda: not (service.data / f"{job_id}.csv").exists())
 
 
 def test_cancel_during_conversion_accepts_another_upload(service):
@@ -143,7 +144,7 @@ def test_cancel_at_measured_progress_in_each_stream(service, operation):
     assert result(service, second) == [{"sku": "SKU-A", "code": "0017"}]
     assert 65536 < int((service.data / "bytes-at-stop").read_text()) < total
     job_id = stopped["id"]
-    assert (service.data / f"{job_id}.{fmt}").read_bytes() == data
+    until(lambda: not (service.data / f"{job_id}.{fmt}").exists())
     assert not list(service.data.rglob(f"{job_id}.*.attempt-*"))
     assert not list((service.data / job_id).glob("step-*"))
     assert service.client.get(url + "/result").status_code == 409

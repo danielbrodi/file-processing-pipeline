@@ -36,7 +36,7 @@ Each additional owner gets its own entry and key. Reuse the same owner ID to ret
 docker compose up --build -d
 ```
 
-The API listens on `http://127.0.0.1:8000`. One worker processes jobs on this host. The named volume retains files and job state when containers restart. Automatic file expiry is planned.
+The API listens on `http://127.0.0.1:8000`. One worker processes jobs on this host. The named volume retains files and job state when containers restart.
 
 ## Submit a CSV
 
@@ -119,6 +119,16 @@ The download is named `<job-id>.csv` and preserves the member's bytes. Use `"out
 ZIP support covers ordinary single-disk archives with one regular data member, optional directories, and a central directory up to 64 KiB. Stored and deflated members are supported. Encrypted, ZIP64, special-file, and unsafe-path entries fail extraction. The worker chooses its own destination filename.
 
 Set `PIPELINE_MAX_EXPANDED_BYTES` to a positive integer in the Compose environment to change the worker's extraction limit (default 100,000,000). Recreate the worker to apply it. The limit counts member bytes during extraction. The separate upload limit remains 100,000,000 file bytes.
+
+## Result retention
+
+Results are available for 24 hours after publication by default. Set `PIPELINE_RESULT_RETENTION_SECONDS` to a positive integer and recreate the services to change the lifetime for future results. Poll the owner's status URL for the UTC `result_expires_at` deadline. It is null until publication.
+
+At the deadline, status still reports `COMPLETED` with its step history, `result_url` becomes null and new owner downloads receive `410 Gone`. A download admitted before the deadline can finish. Another owner's key continues to receive `404`.
+
+The worker reclaims input and intermediate files after a job reaches a terminal state. A file shared with a live input or retained result stays on disk. Physical deletion runs between jobs and while idle. On older volumes, a completed result with an unknown publication time gets 24 hours from the first upgrade. Restarting the services preserves that deadline.
+
+For the first upgrade from a version without retention, finish active uploads, run `docker compose stop api worker`, then `docker compose up --build -d` with the same data volume. Older upload handlers did not take the lock used during the initial orphan inventory.
 
 ## Verify
 

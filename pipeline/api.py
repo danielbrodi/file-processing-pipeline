@@ -6,12 +6,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import contextmanager_in_threadpool
 import simplejson
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from multipart import MultipartError, MultipartSegment, PushMultipartParser, parse_options_header
 from starlette.concurrency import run_in_threadpool
 
-from pipeline import store
+from pipeline import retention, store
 from pipeline.archives import check_zip_signature
 from pipeline.auth import Owner, configured_keys
 from pipeline.conversion import MAX_FILE_BYTES, check_csv, check_json, sync_directory
@@ -19,7 +20,6 @@ from pipeline.events import log_event
 from pipeline.status import job_status
 from pipeline.steps import checked_steps
 
-MEDIA_TYPES = {"csv": "text/csv", "json": "application/json", "csv.gz": "application/gzip", "json.gz": "application/gzip"}
 UPLOAD_TYPES = {
     "csv": {None, "text/csv", "application/csv", "text/plain", "application/octet-stream", "application/vnd.ms-excel"},
     "json": {None, "application/json", "text/plain", "application/octet-stream"},
@@ -90,6 +90,11 @@ async def receive_upload(request, output):
     return name, size, input_format, steps
 
 
+def reserve_upload_path(path):
+    with store.database() as db:
+        retention.reserve(db, path)
+
+
 def publish_input(job_id, owner, temporary, name, size, input_format, steps):
     try:
         check = {"csv": check_csv, "json": check_json, "zip": check_zip_signature}[input_format]
@@ -97,6 +102,7 @@ def publish_input(job_id, owner, temporary, name, size, input_format, steps):
     except (csv.Error, ValueError) as exc:
         raise HTTPException(415, f"Invalid {input_format.upper()} input: {exc}") from exc
     input_file = f"{job_id}.{input_format}"
+    reserve_upload_path(input_file)
     temporary.rename(store.DATA / input_file)
     sync_directory(store.DATA)
     store.enqueue(job_id, owner, input_file, name, size, steps, input_format)
@@ -106,14 +112,16 @@ def publish_input(job_id, owner, temporary, name, size, input_format, steps):
 async def submit(request: Request, owner: Owner):
     job_id = uuid4().hex
     temporary = store.DATA / f"{job_id}.upload"
-    try:
-        with temporary.open("xb") as output:
-            name, size, input_format, steps = await receive_upload(request, output)
-            await run_in_threadpool(output.flush)
-            await run_in_threadpool(os.fsync, output.fileno())
-        await run_in_threadpool(publish_input, job_id, owner, temporary, name, size, input_format, steps)
-    finally:
-        temporary.unlink(missing_ok=True)
+    async with contextmanager_in_threadpool(retention.upload_guard(store.DATA, job_id)):
+        await run_in_threadpool(reserve_upload_path, temporary.name)
+        try:
+            with temporary.open("xb") as output:
+                name, size, input_format, steps = await receive_upload(request, output)
+                await run_in_threadpool(output.flush)
+                await run_in_threadpool(os.fsync, output.fileno())
+            await run_in_threadpool(publish_input, job_id, owner, temporary, name, size, input_format, steps)
+        finally:
+            temporary.unlink(missing_ok=True)
     log_event("job_accepted", job_id)
     return {"id": job_id, "status_url": f"/jobs/{job_id}"}
 
@@ -142,11 +150,37 @@ def cancel(job_id: str, owner: Owner):
     return status(job_id, owner)
 
 
+class ResultResponse(FileResponse):
+    def __init__(self, job):
+        self.job = job
+        fmt = job["result_format"]
+        super().__init__(retention.safe_path(store.DATA, job["result_file"]), media_type=retention.MEDIA_TYPES[fmt],
+                         filename=f"{job['id']}.{fmt}", headers={"Cache-Control": "private, no-store"})
+
+    async def __call__(self, scope, receive, send):
+        # Pin the Linux inode and check the deadline at admission. FileResponse
+        # can reopen this descriptor for range reads even after unlink.
+        try:
+            source = await run_in_threadpool(open, self.path, "rb")
+        except FileNotFoundError:
+            if retention.available(self.job):
+                raise
+        else:
+            with source:
+                if retention.available(self.job):
+                    self.path = f"/proc/self/fd/{source.fileno()}"
+                    extensions = dict(scope.get("extensions", {}))
+                    extensions.pop("http.response.pathsend", None)
+                    return await super().__call__({**scope, "extensions": extensions}, receive, send)
+        response = JSONResponse({"detail": "Result expired"}, status_code=410, headers={"Cache-Control": "no-store"})
+        await response(scope, receive, send)
+
+
 @app.get("/jobs/{job_id}/result")
 def download(job_id: str, owner: Owner):
     job = find_job(job_id, owner)
     if job["state"] != "COMPLETED":
         raise HTTPException(409, "Result unavailable", headers={"Cache-Control": "no-store"})
-    result_format = job["result_format"]
-    return FileResponse(store.DATA / job["result_file"], media_type=MEDIA_TYPES[result_format],
-                        filename=f"{job_id}.{result_format}")
+    if not retention.available(job):
+        raise HTTPException(410, "Result expired", headers={"Cache-Control": "no-store"})
+    return ResultResponse(job)

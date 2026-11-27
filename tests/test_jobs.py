@@ -4,6 +4,7 @@ import json
 import signal
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import ANY, patch
 
@@ -348,6 +349,7 @@ def test_validate_then_convert_reports_ordered_status(service):
     service.wait_stopped(worker)
     assert service.client.get(url).raise_for_status().json() == {
         "id": job_id, "state": "PROCESSING", "current_step_index": 1, "result_url": None,
+        "result_expires_at": None,
         "created_at": ANY, "started_at": ANY, "finished_at": None, "duration_ms": ANY, "error": None,
         "steps": [step_status(VALIDATE, "COMPLETED", 1), step_status(CONVERT, "RUNNING", 1)],
     }
@@ -428,6 +430,7 @@ def test_single_step_example_remains_compatible(service):
     service.worker()
     done = service.wait_state(url, "COMPLETED")
     assert done["step"] == done["steps"][0] == step_status(CONVERT, "COMPLETED", 1)
+    assert datetime.fromisoformat(done["result_expires_at"]) - datetime.fromisoformat(done["finished_at"]) == timedelta(days=1)
     assert done["current_step_index"] is None
     assert service.client.get(done["result_url"]).raise_for_status().json() == [{"sku": "SKU-A", "code": "0017"}]
 

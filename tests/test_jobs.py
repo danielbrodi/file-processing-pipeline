@@ -1,8 +1,10 @@
+import errno
 import fcntl
 import signal
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -112,6 +114,39 @@ def test_malformed_later_record(service):
     assert status["step"]["state"] == "FAILED"
     assert status["step"]["attempts"] == 1
     assert "line 3" in status["step"]["error"]
+    assert status["result_url"] is None
+    assert service.client.get(f"{url}/result").status_code == 409
+
+
+def test_disk_full_during_conversion(service, monkeypatch):
+    from pipeline import worker
+
+    url = submit(service.client)
+    job_id = url.rsplit("/", 1)[1]
+    partial = service.data / f"{job_id}.attempt-1.json"
+    monkeypatch.setattr(worker.store, "DATA", service.data)
+    finish = worker.store.finish
+
+    def fail_during_write(source, output):
+        assert output == partial
+        output.write_bytes(b'[{"sku":')
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def finish_after_cleanup(db, job_id, *, error):
+        if partial.exists():
+            raise sqlite3.OperationalError("Failure update attempted while partial output still exists")
+        finish(db, job_id, error=error)
+
+    monkeypatch.setattr(worker, "convert", fail_during_write)
+    monkeypatch.setattr(worker.store, "finish", finish_after_cleanup)
+    # Stop the real worker when it polls an empty queue after handling the job.
+    with patch.object(worker.time, "sleep", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        worker.run()
+
+    assert not partial.exists()
+    status = service.client.get(url).raise_for_status().json()
+    assert status["state"] == status["step"]["state"] == "FAILED"
+    assert "No space left on device" in status["step"]["error"]
     assert status["result_url"] is None
     assert service.client.get(f"{url}/result").status_code == 409
 

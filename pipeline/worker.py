@@ -21,9 +21,9 @@ def run():
             try:
                 convert(store.DATA / input_file, output)
             except (csv.Error, ValueError, OSError) as exc:
+                output.unlink(missing_ok=True)
                 with store.database() as db:
                     store.finish(db, job_id, error=str(exc))
-                output.unlink(missing_ok=True)
             else:
                 with store.database() as db:
                     store.finish(db, job_id, result=output.name)

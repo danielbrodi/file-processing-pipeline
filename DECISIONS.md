@@ -16,7 +16,7 @@
 
 - **Approach chosen** — Open. How does cleanup find expired files and recover after a crash?
 - **Input files** — Open. When can the original upload be removed?
-- **Intermediate files** — Open. When can completed step outputs and incomplete writes be removed?
+- **Intermediate files** — On a handled conversion error, remove the current attempt's unpublished output before updating SQLite. The partial file may occupy space needed by the failure transaction on the shared volume. Cleanup of completed intermediates and files left by a process crash remains open.
 - **Output files** — Open. How is the retention period configured, and when is the final result deleted?
 
 ## 4. Progress Tracking

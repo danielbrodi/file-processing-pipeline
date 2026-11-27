@@ -15,6 +15,8 @@ Read the [project brief](context/project-brief.md) for the product goals, constr
 
 Start every commit subject and PR title with one of these prefixes, followed by an imperative verb and a specific outcome.
 
+PRs are squash-merged into `master`. Write the PR title as the commit subject you want in the project history.
+
 | Prefix | When to use it |
 | --- | --- |
 | `[setup]` | Set up the repository or contributor workflow. |

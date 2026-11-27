@@ -1,6 +1,6 @@
 # File processing pipeline
 
-Upload a CSV, optionally validate it, and convert it to a downloadable JSON array. Column headers become keys and all values remain strings, including leading zeros.
+Upload CSV or a JSON array of flat objects. A pipeline can validate the input, transform records, and convert between CSV and JSON. Poll the job and download the final file with the same owner's bearer key.
 
 ## Tech stack
 
@@ -66,6 +66,25 @@ The API checks the header before acceptance. The worker validates the entire CSV
 If validation fails, its entry gives the reason and conversion is `SKIPPED` with zero attempts. An interrupted step gets one retry. The result endpoint returns `409` until a completed job publishes its JSON.
 
 Missing or invalid keys receive `401`. A valid key for a different owner receives the same `404` as an unknown job ID, including when the file is ready.
+
+## Transform JSON and download CSV
+
+```sh
+curl -sS -H "Authorization: Bearer $API_KEY" -F "file=@examples/products.json;type=application/json" -F "pipeline=<examples/transform-to-csv.json" http://127.0.0.1:8000/jobs
+```
+
+Poll and download as in the CSV example. The [example pipeline](examples/transform-to-csv.json) keeps records where `category` equals `"tea"`, trims and uppercases the label, and selects `sku` and `label` in that order. The attachment is named `<job-id>.csv`, is served as `text/csv`, and contains:
+
+```csv
+sku,label
+0017,GREEN
+```
+
+- Both formats accept an optional leading `validate` with a matching `expected_type`, followed by `transform`, `convert`, or both. A terminal transform preserves the input format. Convert accepts the opposite format in `output_format`.
+- Transform applies `filter` first, then `operations` in list order (`trim`, `uppercase`, `lowercase` on strings), then `select_columns` in list order. Supply at least one of the three parameters. String equality is case-sensitive. Numeric equality compares exact values. Booleans and numbers are distinct. Missing requested fields or incompatible operations fail the step.
+- A JSON upload uses UTF-8 and a top-level array. Admission checks the opening bracket. The worker reads through EOF and requires flat objects with distinct keys and scalar values. JSON transforms preserve scalar types. JSON numbers in filters, status, and output retain their numeric value, including integers beyond 64 bits and exact decimals.
+- JSON-to-CSV uses the first object's key order. Later objects must have the same keys, in any order. Strings retain their contents, numbers use exact numeric text, booleans use `true` or `false`, and null produces an empty cell. CSV-to-JSON reads every cell as a string. Standard CSV quoting handles commas, quotes, and embedded newlines.
+- An empty JSON array converts to a zero-byte CSV because it carries no column names. A transform that filters out every record writes `[]` for JSON or the known header for CSV. A header-only CSV converts to `[]`. JSON downloads use `application/json` and the filename `<job-id>.json`.
 
 ## Verify
 

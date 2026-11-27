@@ -1,6 +1,5 @@
 """SQLite owns the queue, step state, and references to published files."""
 
-import json
 import os
 import sqlite3
 from contextlib import closing, contextmanager
@@ -8,9 +7,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
 
+import simplejson
+
 DATA = Path(os.environ.get("PIPELINE_DATA", "/data"))
-CONVERSION = {"step": "convert", "params": {"output_format": "json"}}
-VALIDATION = {"step": "validate", "params": {"expected_type": "csv"}}
 
 
 class ClaimedStep(NamedTuple):
@@ -19,6 +18,8 @@ class ClaimedStep(NamedTuple):
     position: int
     name: str
     attempt: int
+    input_format: str
+    params: dict
 
 
 @contextmanager
@@ -51,27 +52,43 @@ def initialize():
         columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
         if "owner_id" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN owner_id TEXT")
+        if "input_format" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN input_format TEXT NOT NULL DEFAULT 'csv'")
+            db.execute("ALTER TABLE jobs ADD COLUMN result_format TEXT")
+            db.execute("UPDATE jobs SET result_format = 'json' WHERE result_file IS NOT NULL")
 
         columns = {row["name"] for row in db.execute("PRAGMA table_info(steps)")}
-        if "input_file" in columns:
-            return
-        if "position" in columns:
-            for column in ("input_file", "output_file", "started_at", "finished_at"):
-                db.execute(f"ALTER TABLE steps ADD COLUMN {column} TEXT")
-        else:
-            create_ordered_steps(db, legacy=bool(columns))
+        if "input_file" not in columns:
+            migrate_step_files(db, columns)
+        if "input_format" not in columns:
+            db.execute("ALTER TABLE steps ADD COLUMN input_format TEXT")
+            db.execute("ALTER TABLE steps ADD COLUMN output_format TEXT")
+            db.execute("""
+                UPDATE steps SET input_format = 'csv', output_format = CASE
+                    WHEN output_file IS NULL THEN NULL
+                    WHEN json_extract(definition, '$.step') = 'validate' THEN 'csv'
+                    ELSE 'json' END
+                WHERE input_file IS NOT NULL
+            """)
 
-        # Both previous versions read the original upload for every attempted step.
-        # Only successful validation and publication establish an output reference.
-        db.execute("""
-            UPDATE steps SET input_file = jobs.input_file,
-                output_file = CASE
-                    WHEN steps.state = 'COMPLETED' AND json_extract(definition, '$.step') = 'validate'
-                        THEN jobs.input_file
-                    WHEN steps.state = 'COMPLETED' AND jobs.state = 'COMPLETED' THEN jobs.result_file
-                END
-            FROM jobs WHERE steps.job_id = jobs.id AND steps.attempts > 0
-        """)
+
+def migrate_step_files(db, columns):
+    if "position" in columns:
+        for column in ("input_file", "output_file", "started_at", "finished_at"):
+            db.execute(f"ALTER TABLE steps ADD COLUMN {column} TEXT")
+    else:
+        create_ordered_steps(db, legacy=bool(columns))
+
+    # Before 2.2 every attempted step read the original CSV.
+    db.execute("""
+        UPDATE steps SET input_file = jobs.input_file,
+            output_file = CASE
+                WHEN steps.state = 'COMPLETED' AND json_extract(definition, '$.step') = 'validate'
+                    THEN jobs.input_file
+                WHEN steps.state = 'COMPLETED' AND jobs.state = 'COMPLETED' THEN jobs.result_file
+            END
+        FROM jobs WHERE steps.job_id = jobs.id AND steps.attempts > 0
+    """)
 
 
 def create_ordered_steps(db, *, legacy):
@@ -102,14 +119,14 @@ def create_ordered_steps(db, *, legacy):
         db.execute("DROP TABLE legacy_steps")
 
 
-def enqueue(job_id, owner_id, input_file, original_name, size, steps):
+def enqueue(job_id, owner_id, input_file, original_name, size, steps, input_format="csv"):
     with database() as db:
         db.execute(
-            "INSERT INTO jobs(id, owner_id, input_file, original_name, input_bytes) VALUES (?, ?, ?, ?, ?)",
-            (job_id, owner_id, input_file, original_name, size),
+            "INSERT INTO jobs(id, owner_id, input_file, original_name, input_bytes, input_format) VALUES (?, ?, ?, ?, ?, ?)",
+            (job_id, owner_id, input_file, original_name, size, input_format),
         )
         db.executemany("INSERT INTO steps(job_id, position, definition) VALUES (?, ?, ?)",
-                       ((job_id, i, json.dumps(step)) for i, step in enumerate(steps)))
+                       ((job_id, i, simplejson.dumps(step, use_decimal=True)) for i, step in enumerate(steps)))
 
 
 def lookup(job_id, owner_id):
@@ -136,18 +153,21 @@ def fail(db, job_id, position, error):
 
 
 def start_step(db, job_id, position, started_at):
+    step = db.execute("SELECT * FROM steps WHERE job_id = ? AND position = ?", (job_id, position)).fetchone()
+    if step["state"] == "RUNNING":
+        source = step["input_file"], step["input_format"]
+    elif position == 0:
+        source = db.execute("SELECT input_file, input_format FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    else:
+        source = db.execute("""
+            SELECT output_file, output_format FROM steps WHERE job_id = ? AND position = ? AND state = 'COMPLETED'
+        """, (job_id, position - 1)).fetchone()
     row = db.execute("""
         UPDATE steps SET state = 'RUNNING', attempts = attempts + 1, started_at = ?,
-            input_file = CASE
-                WHEN state = 'RUNNING' THEN input_file
-                WHEN position = 0 THEN (SELECT input_file FROM jobs WHERE id = steps.job_id)
-                ELSE (SELECT prev.output_file FROM steps AS prev
-                      WHERE prev.job_id = steps.job_id AND prev.position = steps.position - 1
-                        AND prev.state = 'COMPLETED')
-            END
-        WHERE job_id = ? AND position = ? RETURNING input_file, definition, attempts
-    """, (started_at, job_id, position)).fetchone()
-    return ClaimedStep(job_id, row["input_file"], position, json.loads(row["definition"])["step"], row["attempts"])
+            input_file = ?, input_format = ? WHERE job_id = ? AND position = ? RETURNING attempts
+    """, (started_at, *source, job_id, position)).fetchone()
+    definition = simplejson.loads(step["definition"], use_decimal=True)
+    return ClaimedStep(job_id, source[0], position, definition["step"], row["attempts"], source[1], definition["params"])
 
 
 def claim():
@@ -163,8 +183,8 @@ def claim():
         if active is not None:
             if active["attempts"] < 2:
                 return start_step(db, active["id"], active["position"], datetime.now(UTC).isoformat())
-            name = json.loads(active["definition"])["step"]
-            operation = "Validation" if name == "validate" else "Conversion"
+            name = simplejson.loads(active["definition"], use_decimal=True)["step"]
+            operation = {"validate": "Validation", "transform": "Transform", "convert": "Conversion"}[name]
             fail(db, active["id"], active["position"], f"{operation} interrupted on both attempts")
 
         job = db.execute("""
@@ -176,22 +196,17 @@ def claim():
         return start_step(db, job["id"], 0, datetime.now(UTC).isoformat())
 
 
-def advance_after_validation(step, size):
+def complete_step(step, output_file, output_format, validated_bytes=None):
     with database() as db:
         handoff_at = datetime.now(UTC).isoformat()
         db.execute("""
-            UPDATE steps SET state = 'COMPLETED', output_file = input_file, finished_at = ?,
-                validated_type = 'csv', validated_bytes = ?
+            UPDATE steps SET state = 'COMPLETED', output_file = ?, output_format = ?, finished_at = ?,
+                validated_type = ?, validated_bytes = ?
             WHERE job_id = ? AND position = ?
-        """, (handoff_at, size, step.job_id, step.position))
-        return start_step(db, step.job_id, step.position + 1, handoff_at)
-
-
-def publish(step, result):
-    with database() as db:
-        db.execute("""
-            UPDATE steps SET state = 'COMPLETED', output_file = ?, finished_at = ?
-            WHERE job_id = ? AND position = ?
-        """, (result, datetime.now(UTC).isoformat(), step.job_id, step.position))
-        db.execute("UPDATE jobs SET state = 'COMPLETED', result_file = ? WHERE id = ?",
-                   (result, step.job_id))
+        """, (output_file, output_format, handoff_at, step.input_format if validated_bytes is not None else None,
+              validated_bytes, step.job_id, step.position))
+        next_position = step.position + 1
+        if db.execute("SELECT 1 FROM steps WHERE job_id = ? AND position = ?", (step.job_id, next_position)).fetchone():
+            return start_step(db, step.job_id, next_position, handoff_at)
+        db.execute("UPDATE jobs SET state = 'COMPLETED', result_file = ?, result_format = ? WHERE id = ?",
+                   (output_file, output_format, step.job_id))

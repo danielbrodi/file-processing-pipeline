@@ -4,14 +4,14 @@ The [project brief](project-brief.md) defines the product. The [decision record]
 
 | Component | Responsibility |
 | --- | --- |
-| FastAPI process | Authenticate each request using the configured API keys, check the requested operation and CSV header, enqueue accepted jobs, and serve status and results to their owner. |
-| Worker process | Hold the single-worker lock, claim a job, run its ordered CSV steps, and publish a JSON array. |
+| FastAPI process | Authenticate requests, check the pipeline and CSV header or JSON array opening, enqueue jobs, and serve the committed result format to the owner. |
+| Worker process | Hold the single-worker lock, claim a job, run its ordered validation, transform, and conversion steps, and publish the final file. |
 | SQLite | Store the owner, input reference, ordered step definitions, states, attempts, validation metadata, errors, and published result reference. A pending job is available work. |
 | Shared local Docker volume | Hold the SQLite database, worker lock, uploaded inputs, and per-attempt outputs across container restarts. |
 
 ## When a job ID is safe to return
 
-The [API](../pipeline/api.py) resolves the bearer key to an owner ID before receiving the file into a temporary path. It flushes and syncs the file, checks its header, renames it, and syncs the directory. One SQLite transaction then inserts the owner's job and all checked steps in submission order. Only after this commit does the API return `202`. If the API dies after replying, the worker has the complete input and instructions. The owner can query the same job ID when the API restarts. Death before the commit can leave a file for future cleanup.
+The [API](../pipeline/api.py) resolves the bearer key to an owner ID before receiving the file into a temporary path. It flushes and syncs the file, checks the CSV header or JSON array opening, renames it, and syncs the directory. One SQLite transaction then inserts the owner's job and all checked steps in submission order. Only after this commit does the API return `202`. If the API dies after replying, the worker has the complete input and instructions. The owner can query the same job ID when the API restarts. Death before the commit can leave a file for future cleanup.
 
 Both status and download look up the job by ID and authenticated owner together. API keys stay in the API configuration. Jobs from a pre-ownership volume have no recorded owner and are inaccessible through these endpoints.
 
@@ -21,8 +21,10 @@ The API and worker serialize schema initialization with `BEGIN IMMEDIATE`. On mi
 
 The [worker](../pipeline/worker.py) takes a Linux process lock on the shared volume. Its first [claim](../pipeline/store.py) marks the job `PROCESSING` and records the upload as the first step's input. Each claim increments that step's attempt count and records its latest UTC start time. File processing runs outside SQLite write transactions.
 
-Successful validation saves its input path as its output, along with the CSV type, byte size, and finish time. In the same transaction, conversion takes that output path from the preceding step and saves it as its own input. At commit, conversion is already running on attempt one, even if it has yet to open the CSV.
+Successful validation passes through its input path and format and records byte size and finish time. A transform writes a new file in its input format. Conversion writes the requested output format. Each new file includes the job, step position, and attempt in its name. After file and directory sync, the worker commits the output path and format together. That transaction claims the successor with the same path and format, or publishes the final pair on the job. The download endpoint derives the attachment name and media type from the published format.
 
-A crash during either step leaves the client seeing `PROCESSING` without a result link. The replacement acquires the released lock and retries the running step from its own recorded input path. Each conversion attempt writes a fresh file. Once the file and directory are synced, one transaction records the step's output and finish time, completes the job and step, and publishes that path for download. If the retry also dies, the next worker records terminal failure and skips later pending steps. The [integration tests](../tests/test_jobs.py) kill conversion at entry and after writing the JSON and verify that validation's entire row survives recovery.
+Schema initialization backfills formats for pre-2.3 volumes. Known inputs and validated outputs were CSV and published conversions were JSON. Null references keep a null format. Existing paths and timestamps are preserved. A restarted worker uses both values from its saved claim.
+
+A crash during processing leaves the client seeing `PROCESSING` without a result link. The replacement acquires the released lock and retries the running step. If the retry also dies, the next worker records terminal failure and skips later pending steps. The [crash tests](../tests/test_jobs.py) kill conversion at entry and after writing JSON and verify that validation's entire row survives recovery. The [transform tests](../tests/test_transforms.py) interrupt JSON-to-CSV conversion and verify that the replacement publishes CSV from the saved JSON intermediate.
 
 When conversion raises a write error, the worker deletes the current attempt's output before it opens the transaction to record the failure. The [disk-full regression test](../tests/test_jobs.py) checks this order with a simulated write error and verifies the result endpoint returns `409`.

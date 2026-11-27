@@ -1,0 +1,10 @@
+{
+  "pipeline": [
+    {"step":"transform","params":{
+      "filter":{"field":"category","equals":"tea"},
+      "operations":[{"field":"label","op":"trim"},{"field":"label","op":"uppercase"}],
+      "select_columns":["sku","label"]
+    }},
+    {"step":"convert","params":{"output_format":"csv"}}
+  ]
+}

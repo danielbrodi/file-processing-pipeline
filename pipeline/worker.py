@@ -1,31 +1,36 @@
 import csv
 import fcntl
 import time
+from decimal import DecimalException
+
+import ijson
 
 from pipeline import store
-from pipeline.conversion import convert, validate
+from pipeline.conversion import validate, write_records
 
 
 def process(step):
     source = store.DATA / step.input_file
     output = None
+    output_format = step.input_format
+    size = None
     try:
         if step.name == "validate":
-            size = validate(source)
+            size = validate(source, step.input_format)
         else:
-            output = store.DATA / f"{step.job_id}.attempt-{step.attempt}.json"
-            convert(source, output)
-    except (csv.Error, ValueError, OSError) as exc:
+            if step.name == "convert":
+                output_format = step.params["output_format"]
+            output = store.DATA / f"{step.job_id}.step-{step.position}.attempt-{step.attempt}.{output_format}"
+            transform_params = step.params if step.name == "transform" else None
+            write_records(source, output, step.input_format, output_format, transform_params)
+    except (csv.Error, ijson.JSONError, DecimalException, ValueError, OSError, OverflowError) as exc:
         if output is not None:
             output.unlink(missing_ok=True)
         with store.database() as db:
             store.fail(db, step.job_id, step.position, str(exc))
         return None
 
-    if output is None:
-        return store.advance_after_validation(step, size)
-    store.publish(step, output.name)
-    return None
+    return store.complete_step(step, output.name if output is not None else step.input_file, output_format, size)
 
 
 def run():

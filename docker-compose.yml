@@ -1,0 +1,26 @@
+services:
+  api:
+    build:
+      context: .
+      target: runtime
+    ports:
+      - "127.0.0.1:${PIPELINE_PORT:-8000}:8000"
+    environment:
+      - PIPELINE_API_KEYS
+    volumes:
+      - data:/data
+  worker:
+    build:
+      context: .
+      target: runtime
+    command: ["python", "-m", "pipeline.worker"]
+    restart: on-failure
+    volumes:
+      - data:/data
+  tests:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+volumes:
+  data:

@@ -10,7 +10,7 @@ Codex helped me organize the pipeline requirements into a brief that distinguish
 
 ## What I Had to Fix
 
-I proposed keeping a project brief in `context/` so a contributor or agent starting from a fresh clone could understand what we’re building and why. Codex initially suggested relying on the README and decision record. I pushed back because neither gave a new contributor the product goals, constraints, and acceptance criteria in one place. I chose [`context/project-brief.md`](context/project-brief.md) for that purpose and asked Codex to draft it and link it from [`AGENTS.md`](AGENTS.md).
+During my review, I asked Codex to show me what it saved for each job. I flagged a gap the nine passing tests had missed: the job had no owner ID, so anyone who knew its ID could check its status or download the result. I asked Codex to save the owner ID when creating the job and check it on both requests. I also asked for a test where client B uses a valid key and client A’s exact job ID. Both requests now return 404.
 
 ## What AI Struggled With
 

@@ -12,7 +12,7 @@ The [project brief](project-brief.md) defines the product. The [decision record]
 
 ## When a job ID is safe to return
 
-The [API](../pipeline/api.py) resolves the bearer key to an owner ID before receiving the file into a temporary path. It flushes and syncs the file, checks the CSV header or JSON array opening, renames it, and syncs the directory. One SQLite transaction then inserts the owner's job and all checked steps in submission order. Only after this commit does the API return `202`. If the API dies after replying, the worker has the complete input and instructions. The owner can query the same job ID when the API restarts. Death before the commit can leave a file for future cleanup.
+The API resolves the bearer key to an owner ID and streams the upload to a temporary file. It flushes and syncs the file, checks the CSV header, JSON array opening or ZIP signature, renames the file, and syncs the directory. One SQLite transaction then inserts the owner's job and all checked steps in submission order. Only after this commit does the API return `202`. If the API dies after replying, the worker has the complete input and instructions. If it dies between rename and commit, the cleanup worker can reclaim the reserved file. [Upload handler](../pipeline/api.py)
 
 Both status and download look up the job by ID and authenticated owner together. API keys stay in the API configuration. Jobs from a pre-ownership volume have no recorded owner and are inaccessible through these endpoints.
 

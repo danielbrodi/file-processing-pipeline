@@ -6,7 +6,7 @@ import sys
 from contextlib import contextmanager
 from uuid import UUID
 
-from pipeline import api, cleanup, retention, store, worker
+from pipeline import api, cleanup, dispatcher, retention, store, worker
 
 app = api.app
 root = store.DATA
@@ -82,4 +82,7 @@ if __name__ == "__main__":
             stop()
 
     cleanup.unlink_file = observed_unlink
-    worker.run()
+    if point == "dispatcher":
+        dispatcher.run()
+    else:
+        worker.run()

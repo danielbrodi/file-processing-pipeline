@@ -6,6 +6,7 @@ The [project brief](project-brief.md) defines the product. The [decision record]
 | --- | --- |
 | FastAPI process | Authenticate requests, check the pipeline and the input's CSV header, JSON array opening, or ZIP signature, enqueue jobs, and serve the committed result format to the owner. |
 | Worker process | Hold the single-worker lock, claim a job, run ordered archive and record steps, and publish the final file. |
+| Webhook dispatcher | Hold a separate process lock, claim one published event, send to an approved endpoint and record the delivery outcome. |
 | SQLite | Store the owner, input reference, ordered step definitions, states, attempts, validation metadata, errors, and published result reference. A pending job is available work. |
 | Shared local Docker volume | Hold the SQLite database, worker lock, uploaded inputs, and per-attempt outputs across container restarts. |
 
@@ -45,6 +46,14 @@ The API holds one of 32 shared upload locks from before reserving the temporary 
 
 The worker registers attempt paths during claim. The terminal transaction schedules each file according to all jobs that use it. Only the worker holding the process lock performs cleanup, between jobs or while idle. When the API cancels a running job, a standby cannot race the still-running writer to delete its input or output. After worker death the replacement can resume reclamation. File I/O runs outside the deletion transactions.
 
-The download response pins a Linux file descriptor, checks expiry at admission, and serves range and full responses through `/proc/self/fd` for the lifetime of the response. A stalled download can finish after unlink. Status and new downloads enforce the deadline even while physical cleanup is delayed. Milestone 3 can extend the job's effective deadline and reschedule its file in the same transaction that records a delivery hold.
+The download response pins a Linux file descriptor, checks expiry at admission, and serves range and full responses through `/proc/self/fd` for the lifetime of the response. A stalled download can finish after unlink. Status and new downloads enforce the deadline even while physical cleanup is delayed.
 
 During upgrade both services finish backfilling job references before serving or collecting. They read jobs in pages, gather available sizes outside the write transaction, and use one persisted upgrade timestamp. The worker also inventories older generated names in bounded batches. A restart during this one-time directory pass can revisit entries safely. Subsequent maintenance uses the indexed due time. [File records](../pipeline/retention.py) · [Cleanup](../pipeline/cleanup.py) · [Integration tests](../tests/test_retention.py)
+
+## Publishing and sending a completion event
+
+With a final notify step, the file worker's publication transaction also inserts one delivery per job with a unique event ID, the step position and the publication-time lifetime. Cleanup holds the published path while delivery is pending or sending. Other intermediates keep their ordinary cleanup schedule. Owner lookup reads job, steps and delivery in the same snapshot. Status reports a null expiry during the hold. Download admission rechecks a held result after opening its file.
+
+The dispatcher claims one indexed event and marks notify running in a short transaction. It checks the persisted endpoint against its own operator configuration, then uses a fresh HTTPX client per send with a five-second overall deadline. It reads response headers and closes the stream. The API alone receives the owner's keys. The dispatcher disables redirects and environment proxies, and starts each send with an empty cookie jar. Delivery logs contain job ID, event ID and bounded outcome details.
+
+The outcome transaction settles the notify step, extends the result deadline using the saved lifetime, and reschedules cleanup. The job finish remains the file publication time. On restart, an unclaimed event is available immediately. For a claimed event the lock holder records an interrupted delivery, since an HTTP side effect can precede its SQLite acknowledgment. Slice 3.2 will define the retry schedule and reuse the event ID. [Dispatcher](../pipeline/dispatcher.py) · [Receiver and recovery tests](../tests/test_delivery.py)

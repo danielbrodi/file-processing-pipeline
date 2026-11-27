@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from pipeline import retention, store
 from pipeline.archives import check_zip_signature
 from pipeline.auth import Owner, configured_keys
+from pipeline.config import webhook_endpoints
 from pipeline.conversion import MAX_FILE_BYTES, check_csv, check_json, sync_directory
 from pipeline.events import log_event
 from pipeline.status import job_status
@@ -30,6 +31,7 @@ UPLOAD_TYPES = {
 @asynccontextmanager
 async def lifespan(app):
     app.state.api_keys = configured_keys()
+    app.state.webhook_endpoints = webhook_endpoints()
     store.initialize()
     yield
 
@@ -84,7 +86,7 @@ async def receive_upload(request, output):
     except (ValueError, DecimalException, RecursionError) as exc:
         raise HTTPException(422, "Pipeline must be valid JSON") from exc
     try:
-        steps = checked_steps(pipeline, input_format)
+        steps = checked_steps(pipeline, input_format, request.app.state.webhook_endpoints)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     return name, size, input_format, steps
@@ -157,17 +159,24 @@ class ResultResponse(FileResponse):
         super().__init__(retention.safe_path(store.DATA, job["result_file"]), media_type=retention.MEDIA_TYPES[fmt],
                          filename=f"{job['id']}.{fmt}", headers={"Cache-Control": "private, no-store"})
 
+    async def available(self):
+        job = self.job
+        if job["result_expires"] is None:
+            # A delivery could have finished and its grace period elapsed since lookup.
+            job = await run_in_threadpool(store.lookup, job["id"], job["owner_id"])
+        return retention.available(job)
+
     async def __call__(self, scope, receive, send):
         # Pin the Linux inode and check the deadline at admission. FileResponse
         # can reopen this descriptor for range reads even after unlink.
         try:
             source = await run_in_threadpool(open, self.path, "rb")
         except FileNotFoundError:
-            if retention.available(self.job):
+            if await self.available():
                 raise
         else:
             with source:
-                if retention.available(self.job):
+                if await self.available():
                     self.path = f"/proc/self/fd/{source.fileno()}"
                     extensions = dict(scope.get("extensions", {}))
                     extensions.pop("http.response.pathsend", None)

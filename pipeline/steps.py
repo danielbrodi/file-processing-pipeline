@@ -27,17 +27,24 @@ def check_transform(params):
             raise ValueError("select_columns requires an ordered list of distinct field names")
 
 
-def checked_steps(definition, input_format):
+def checked_steps(definition, input_format, endpoints):
     if not isinstance(definition, dict) or definition.keys() != {"pipeline"}:
         raise ValueError("Expected a pipeline field")
     steps = definition["pipeline"]
-    if not isinstance(steps, list) or not 1 <= len(steps) <= 5:
-        raise ValueError("Expected one to five steps")
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 6:
+        raise ValueError("Expected file steps and an optional final notify step")
     names = []
-    for step in steps:
+    for position, step in enumerate(steps):
         if not isinstance(step, dict) or step.keys() != {"step", "params"} or not isinstance(step["params"], dict):
             raise ValueError("Each step requires a name and params")
         name, params = step["step"], step["params"]
+        if name == "notify":
+            if position != len(steps) - 1 or not names:
+                raise ValueError("notify must follow the file steps")
+            if (params.keys() != {"webhook_url"} or not isinstance(params["webhook_url"], str)
+                    or params["webhook_url"] not in endpoints):
+                raise ValueError("notify requires an approved webhook endpoint")
+            break
         if input_format == "zip":
             if name != "decompress" or params not in (
                 {"algorithm": "zip", "output_format": "csv"}, {"algorithm": "zip", "output_format": "json"}

@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
+from uuid import uuid4
 
 import simplejson
 
@@ -90,6 +91,11 @@ def initialize():
                     ORDER BY position DESC LIMIT 1
                 ) WHERE state IN ('COMPLETED', 'FAILED')
             """)
+        db.execute("""CREATE TABLE IF NOT EXISTS deliveries (
+            job_id TEXT PRIMARY KEY, position INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
+            state TEXT NOT NULL DEFAULT 'PENDING', retention_seconds INTEGER NOT NULL,
+            FOREIGN KEY(job_id,position) REFERENCES steps(job_id,position))""")
+        db.execute("CREATE INDEX IF NOT EXISTS delivery_queue ON deliveries(state)")
         retention.schema(db)
     retention.migrate(database, DATA)
 
@@ -165,7 +171,15 @@ def lookup(job_id, owner_id):
             SELECT position, definition, state, attempts, error, started_at, finished_at, progress_percent FROM steps
             WHERE job_id = ? ORDER BY position
         """, (job_id,)).fetchall()
-        return {**job, "steps": steps}
+        delivery = db.execute("SELECT event_id,state,position FROM deliveries WHERE job_id = ?", (job_id,)).fetchone()
+        result = {**job, "steps": steps}
+        if delivery:
+            notify = steps[delivery["position"]]
+            result["delivery"] = {"event_id": delivery["event_id"], "state": delivery["state"],
+                                  "attempts": notify["attempts"], "error": notify["error"]}
+            if delivery["state"] in ("PENDING", "SENDING"):
+                result["result_expires"] = None
+        return result
 
 
 def cancel(job_id, owner_id):
@@ -290,9 +304,15 @@ def complete_step(step, output_file, output_format, validated_bytes=None, output
         retention.record(db, step.job_id, output_file, output_format, size=output_bytes,
                          created=handoff_at if step.name != "validate" else None)
         next_position = step.position + 1
-        if db.execute("SELECT 1 FROM steps WHERE job_id = ? AND position = ?", (step.job_id, next_position)).fetchone():
+        successor = db.execute("SELECT json_extract(definition,'$.step') FROM steps WHERE job_id = ? AND position = ?",
+                               (step.job_id, next_position)).fetchone()
+        if successor and successor[0] != "notify":
             return start_step(db, step.job_id, next_position, handoff_at)
+        lifetime = retention.lifetime()
+        if successor:
+            db.execute("INSERT INTO deliveries(job_id,position,event_id,retention_seconds) VALUES (?,?,?,?)",
+                       (step.job_id, next_position, uuid4().hex, lifetime))
         db.execute("""UPDATE jobs SET state = 'COMPLETED', result_file = ?, result_format = ?,
                    finished_at = ?, result_expires = ? WHERE id = ?""",
-                   (output_file, output_format, handoff_at, publication_time + retention.lifetime(), step.job_id))
+                   (output_file, output_format, handoff_at, publication_time + lifetime, step.job_id))
         retention.schedule_job(db, step.job_id)

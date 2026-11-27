@@ -36,7 +36,9 @@ For example, a client could submit a contacts CSV with this sequence:
 
 1. **Upload through download (complete in [PR #3](https://github.com/danielbrodi/file-processing-pipeline/pull/3)).** A client uploads a CSV, receives a job ID, checks its status, and downloads the converted JSON.
 2. **File processing and chaining (next).** Support validation, CSV and JSON transformations, conversion in both directions, gzip compression, and ZIP extraction. Run the first four steps of the contacts pipeline above. Decompress the downloaded gzip file and verify that each JSON record contains only `name` and `email` and that their values match the input. Verify JSON-to-CSV conversion and ZIP extraction separately.
-3. **Webhook notification (planned).** Run the full five-step example. Verify the downloaded result and check that the webhook payload contains the job status and result location. Webhook failure and retry policy remains open.
+3. **Webhook notification (planned).** Run the full five-step example. Verify the downloaded result and check that the webhook payload contains the job status and result location. The result stays available to its owner if delivery fails.
+
+See the [developer delivery plan](delivery-plan.md) for slice order, dependencies, and acceptance checks.
 
 ## Job lifecycle and records
 
@@ -53,7 +55,7 @@ Each step has its own state: **PENDING**, **RUNNING**, **COMPLETED**, **FAILED**
 ## Reliability and visibility
 
 - **Memory.** Design for bounded memory at the upload limit. Prefer streaming uploads and processing where the format allows, chunked transformations, and disk-backed intermediate files. Account for parser and output buffers as well as the upload itself.
-- **Recovery.** Define retryable failures, the treatment of partial progress, and what a client sees when processing stops. For webhooks, settle the retry limit, whether delivery failure fails the job, and how duplicate deliveries are handled.
+- **Recovery.** Define retryable failures, the treatment of partial progress, and what a client sees when processing stops. Report webhook delivery separately and reuse the event ID across retries so receivers can deduplicate.
 - **Retention.** Define separate lifetimes for input, intermediate, and final files and a way to recover cleanup work after a crash. A 24-hour result lifetime is an example; the retention period is configurable.
 - **Observability.** Expose each step’s status. When progress within a step can be measured, choose an update frequency that balances visibility and write overhead.
 
@@ -77,4 +79,4 @@ First prove the path from upload to result download with a simple pipeline, then
 
 ## Open design choices
 
-The [architecture note](architecture.md) describes the implemented milestone. Webhook failure behavior and retention policies remain open. Explain framework, queue, storage, and step choices in the PRs that introduce them. [Design decisions](../DECISIONS.md) covers large files, step failures, cleanup, progress tracking, and one retrospective.
+The [architecture note](architecture.md) describes the implemented milestone. Review transform parameter names before implementing them. Explain framework, queue, storage, and step choices in the PRs that introduce them. [Design decisions](../DECISIONS.md) covers large files, step failures, cleanup, progress tracking, and one retrospective.

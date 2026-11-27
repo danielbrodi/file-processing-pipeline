@@ -1,8 +1,8 @@
-# AI usage
+# AI Tool Usage
 
 ## Tools I Used
 
-OpenAI Codex assisted with environment checks, project planning, and drafting the initial documentation.
+OpenAI Codex.
 
 ## What Helped Most
 
@@ -14,4 +14,4 @@ I proposed keeping a project brief in `context/` so a contributor or agent start
 
 ## What AI Struggled With
 
-Codex carried details from the local Windows setup into its proposed README. The developer wanted a product introduction and the confirmed tech stack. The revised [README](README.md) reflects that distinction. Project-specific run and test commands will become useful once the service exists.
+Codex focused its README proposal on my local Windows setup. I had to redirect it to what a contributor needs first: the purpose of the service and the confirmed tech stack.

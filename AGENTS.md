@@ -16,6 +16,7 @@ From the checkout root with Docker Compose and Linux containers:
 
 - Propose the scope, actions, and checks. Get approval before carrying them out. Ask again if the scope changes.
 - Use a topic branch and merge changes to `master` through a pull request.
+- Name topic branches `<type>/<short-kebab-case-description>`, using the same types as commit subjects. For example, `feat/ordered-pipeline-steps` or `docs/delivery-plan`.
 - Before committing, show the staged diff, verification results, and proposed commit message. Wait for approval.
 - Obtain separate approval before each of these actions: pushing a branch, opening a PR, and merging it.
 

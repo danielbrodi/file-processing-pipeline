@@ -17,8 +17,26 @@ def read_header(reader):
 
 
 def check_csv(path: Path):
-    with path.open(encoding="utf-8-sig", newline="") as source:
+    # The decoder can read ahead into data rows. Invalid bytes in the header
+    # become nonprintable surrogates, while later bytes are checked by the worker.
+    with path.open(encoding="utf-8-sig", errors="surrogateescape", newline="") as source:
         read_header(csv.reader(source, strict=True))
+
+
+def checked_rows(reader, width):
+    for row in reader:
+        if len(row) != width:
+            raise ValueError(f"CSV line {reader.line_num}: expected {width} fields, got {len(row)}")
+        yield row
+
+
+def validate(path: Path):
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.reader(source, strict=True)
+        header = read_header(reader)
+        for _ in checked_rows(reader, len(header)):
+            pass
+        return os.fstat(source.fileno()).st_size
 
 
 def sync_directory(path: Path):
@@ -36,9 +54,7 @@ def convert(source_path: Path, output_path: Path):
         header = read_header(reader)
         output.write("[")
         separator = ""
-        for row in reader:
-            if len(row) != len(header):
-                raise ValueError(f"CSV line {reader.line_num}: expected {len(header)} fields, got {len(row)}")
+        for row in checked_rows(reader, len(header)):
             output.write(separator)
             output.write(json.dumps(dict(zip(header, row)), ensure_ascii=False))
             separator = ",\n"

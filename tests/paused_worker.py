@@ -16,7 +16,15 @@ def pause_once(source, output):
         os.kill(os.getpid(), signal.SIGSTOP)
 
 
+def pause_validation(source):
+    os.kill(os.getpid(), signal.SIGSTOP)
+    return original_validate(source)
+
+
 if __name__ == "__main__":
     original_convert = worker.convert
     worker.convert = pause_once
+    if sys.argv[1] == "validation-entry":
+        original_validate = worker.validate
+        worker.validate = pause_validation
     worker.run()

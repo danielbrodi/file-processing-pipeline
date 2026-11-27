@@ -5,9 +5,19 @@ import os
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 DATA = Path(os.environ.get("PIPELINE_DATA", "/data"))
 CONVERSION = {"step": "convert", "params": {"output_format": "json"}}
+VALIDATION = {"step": "validate", "params": {"expected_type": "csv"}}
+
+
+class ClaimedStep(NamedTuple):
+    job_id: str
+    input_file: str
+    position: int
+    name: str
+    attempt: int
 
 
 @contextmanager
@@ -22,7 +32,9 @@ def database():
 def initialize():
     DATA.mkdir(parents=True, exist_ok=True)
     with database() as db:
-        db.executescript("""
+        # Both services initialize the volume. Inspect and upgrade under one write lock.
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""
             CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY,
                 owner_id TEXT NOT NULL,
@@ -32,67 +44,118 @@ def initialize():
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 state TEXT NOT NULL DEFAULT 'PENDING',
                 result_file TEXT
-            );
-            CREATE INDEX IF NOT EXISTS queued ON jobs(state, created_at);
-            CREATE TABLE IF NOT EXISTS steps (
-                job_id TEXT PRIMARY KEY REFERENCES jobs(id),
-                definition TEXT NOT NULL,
-                state TEXT NOT NULL DEFAULT 'PENDING',
-                attempts INTEGER NOT NULL DEFAULT 0,
-                error TEXT
-            );
+            )
         """)
-        # Both services initialize the volume. Serialize upgrades of pre-ownership databases.
-        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE INDEX IF NOT EXISTS queued ON jobs(state, created_at)")
         columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
         if "owner_id" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN owner_id TEXT")
 
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(steps)")}
+        if "position" in columns:
+            return
+        if columns:
+            db.execute("ALTER TABLE steps RENAME TO legacy_steps")
+        db.execute("""
+            CREATE TABLE steps (
+                job_id TEXT NOT NULL REFERENCES jobs(id),
+                position INTEGER NOT NULL,
+                definition TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'PENDING',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                validated_type TEXT,
+                validated_bytes INTEGER,
+                PRIMARY KEY (job_id, position)
+            )
+        """)
+        if columns:
+            db.execute("""
+                INSERT INTO steps(job_id, position, definition, state, attempts, error)
+                SELECT job_id, 0, definition, state, attempts, error FROM legacy_steps
+            """)
+            db.execute("DROP TABLE legacy_steps")
 
-def enqueue(job_id, owner_id, input_file, original_name, size):
+
+def enqueue(job_id, owner_id, input_file, original_name, size, steps):
     with database() as db:
         db.execute(
             "INSERT INTO jobs(id, owner_id, input_file, original_name, input_bytes) VALUES (?, ?, ?, ?, ?)",
             (job_id, owner_id, input_file, original_name, size),
         )
-        db.execute("INSERT INTO steps(job_id, definition) VALUES (?, ?)",
-                   (job_id, json.dumps(CONVERSION)))
+        db.executemany("INSERT INTO steps(job_id, position, definition) VALUES (?, ?, ?)",
+                       ((job_id, i, json.dumps(step)) for i, step in enumerate(steps)))
 
 
 def lookup(job_id, owner_id):
     with database() as db:
-        return db.execute("""
-            SELECT j.*, s.definition, s.state AS step_state, s.error, s.attempts
-            FROM jobs j JOIN steps s ON j.id = s.job_id WHERE j.id = ? AND j.owner_id = ?
-        """, (job_id, owner_id)).fetchone()
+        db.execute("BEGIN")  # The job and its steps must come from the same snapshot.
+        job = db.execute("SELECT * FROM jobs WHERE id = ? AND owner_id = ?", (job_id, owner_id)).fetchone()
+        if job is None:
+            return None
+        steps = db.execute("""
+            SELECT position, definition, state, attempts, error FROM steps
+            WHERE job_id = ? ORDER BY position
+        """, (job_id,)).fetchall()
+        return {**job, "steps": steps}
 
 
-def finish(db, job_id, *, result=None, error=None):
-    state = "FAILED" if error is not None else "COMPLETED"
-    db.execute("UPDATE steps SET state = ?, error = ? WHERE job_id = ?", (state, error, job_id))
-    db.execute("UPDATE jobs SET state = ?, result_file = ? WHERE id = ?", (state, result, job_id))
+def fail(db, job_id, position, error):
+    db.execute("UPDATE steps SET state = 'FAILED', error = ? WHERE job_id = ? AND position = ?",
+               (error, job_id, position))
+    db.execute("""
+        UPDATE steps SET state = 'SKIPPED'
+        WHERE job_id = ? AND position > ? AND state = 'PENDING'
+    """, (job_id, position))
+    db.execute("UPDATE jobs SET state = 'FAILED', result_file = NULL WHERE id = ?", (job_id,))
+
+
+def start_step(db, job_id, input_file, position):
+    row = db.execute("""
+        UPDATE steps SET state = 'RUNNING', attempts = attempts + 1
+        WHERE job_id = ? AND position = ? RETURNING definition, attempts
+    """, (job_id, position)).fetchone()
+    return ClaimedStep(job_id, input_file, position, json.loads(row["definition"])["step"], row["attempts"])
 
 
 def claim():
-    """Called only by the lock holder, between conversions."""
+    """Called only by the lock holder, between jobs."""
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        # Only a predecessor could have left an active job at this point.
-        job = db.execute("""
-            SELECT id, input_file, attempts FROM jobs JOIN steps ON job_id = id
-            WHERE jobs.state = 'PROCESSING'
+        # Only a predecessor could have left a running step at this point.
+        active = db.execute("""
+            SELECT j.id, j.input_file, s.position, s.definition, s.attempts
+            FROM jobs j JOIN steps s ON s.job_id = j.id
+            WHERE j.state = 'PROCESSING' AND s.state = 'RUNNING'
         """).fetchone()
-        if job is not None and job["attempts"] >= 2:
-            finish(db, job["id"], error="Conversion interrupted on both attempts")
-            job = None
-        if job is None:
-            job = db.execute("""
-                SELECT id, input_file, 0 AS attempts FROM jobs
-                WHERE state = 'PENDING' ORDER BY created_at, rowid LIMIT 1
-            """).fetchone()
+        if active is not None:
+            if active["attempts"] < 2:
+                return start_step(db, active["id"], active["input_file"], active["position"])
+            name = json.loads(active["definition"])["step"]
+            operation = "Validation" if name == "validate" else "Conversion"
+            fail(db, active["id"], active["position"], f"{operation} interrupted on both attempts")
+
+        job = db.execute("""
+            SELECT id, input_file FROM jobs WHERE state = 'PENDING' ORDER BY created_at, rowid LIMIT 1
+        """).fetchone()
         if job is None:
             return None
         db.execute("UPDATE jobs SET state = 'PROCESSING' WHERE id = ?", (job["id"],))
-        db.execute("UPDATE steps SET state = 'RUNNING', attempts = attempts + 1 WHERE job_id = ?",
-                   (job["id"],))
-        return job["id"], job["input_file"], job["attempts"] + 1
+        return start_step(db, job["id"], job["input_file"], 0)
+
+
+def advance_after_validation(step, size):
+    with database() as db:
+        db.execute("""
+            UPDATE steps SET state = 'COMPLETED', validated_type = 'csv', validated_bytes = ?
+            WHERE job_id = ? AND position = ?
+        """, (size, step.job_id, step.position))
+        return start_step(db, step.job_id, step.input_file, step.position + 1)
+
+
+def publish(step, result):
+    with database() as db:
+        db.execute("UPDATE steps SET state = 'COMPLETED' WHERE job_id = ? AND position = ?",
+                   (step.job_id, step.position))
+        db.execute("UPDATE jobs SET state = 'COMPLETED', result_file = ? WHERE id = ?",
+                   (result, step.job_id))

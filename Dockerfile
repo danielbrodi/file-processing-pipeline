@@ -10,4 +10,5 @@ FROM runtime AS test
 COPY requirements-test.txt .
 RUN pip install --no-cache-dir -r requirements-test.txt
 COPY tests ./tests
+COPY examples ./examples
 CMD ["python", "-m", "pytest", "-q", "-s"]

@@ -2,7 +2,7 @@
 
 ## Start here
 
-Read the [project brief](context/project-brief.md) for the product goals, constraints, and release criteria. Consult [design decisions](DECISIONS.md) before proposing an architectural change. An entry marked **Open** needs a decision.
+Read the [project brief](context/project-brief.md) for the product goals, constraints, and release criteria. Consult [design decisions](DECISIONS.md) when working on file handling, step failures, cleanup, or progress tracking.
 
 ## Work with the developer
 
@@ -35,6 +35,10 @@ Choose the prefix for each commit independently. For example, a PR titled `[feat
 
 ## Preserve knowledge in the same PR
 
-- Record consequential choices in [design decisions](DECISIONS.md), including why the approach fits, the alternative considered, and the trade-off.
-- Record material AI contributions and corrections in [AI usage](AI_USAGE.md). Identify who proposed or changed an approach and how it was checked.
+- Keep [design decisions](DECISIONS.md) to its five sections. Update the relevant section when its answer changes and use the fifth for one retrospective. Explain other design choices in the PR description.
+- Keep [AI usage](AI_USAGE.md) to four sections. List the tools used, select one or two concrete cases where AI helped significantly and one or two where its advice needed correction, and describe where it struggled. Prefer file-handling or streaming examples when they arise. Replace a weaker example when a more informative one emerges.
+- Use your judgment before raising an example. Suggest it only if it had a significant effect on the work and you can name a concrete lesson worth sharing. Skip routine decisions and minor corrections. Ask the developer before adding or replacing an example.
+  - **What Helped Most** — The developer adopted an AI suggestion that shaped an important decision or solved a difficult problem. Identify the suggestion and its concrete benefit.
+  - **What I Had to Fix** — The developer corrected AI advice. If a technical disagreement led to the correction, explain what resolved it and how the decision or code changed.
+  - **What AI Struggled With** — AI had difficulty with a specific task. Describe where it got stuck and what the developer had to clarify, investigate, or finish.
 - If a verified constraint or behavior will change how a future contributor implements or tests the system, update the relevant note in [context](context/). Prefer an existing note and link to supporting code, tests, or another source. Mark unresolved questions as open.

@@ -1,21 +1,30 @@
 # Design decisions
 
-## Large File Handling
+## 1. Large File Handling
 
-**Open.** How will uploads and processing steps keep memory bounded for files up to 100 MB? Identify what is buffered, what is streamed or written to disk, and how peak usage is verified.
+- **Approach chosen** — Open. Which stages stream, buffer, or write intermediate data to disk?
+- **Why** — Open. What makes this approach suitable for the supported file formats?
+- **Memory usage** — Open. What bounds peak memory during upload and processing, and how will we verify it with a 100 MB file?
 
-## Step Failure Strategy
+## 2. Step Failure Strategy
 
-**Open.** Which failures can be retried, when should a job stop, and what happens to later steps? Describe what survives a worker crash, including a crash between writing an output and recording step completion.
+- **Approach chosen** — Open. When should the worker retry, fail the job, or skip a failed step and continue?
+- **Why** — Open. When is it safe to repeat a step or pass its input to a later step?
+- **Partial progress** — Open. What can be reused if the worker crashes after writing an output but before recording completion?
 
-## File Cleanup Strategy
+## 3. File Cleanup Strategy
 
-**Open.** When can inputs, intermediate artifacts, incomplete writes, and final outputs be deleted? Explain how expiration is configured and how missed cleanup resumes after an interruption.
+- **Approach chosen** — Open. How does cleanup find expired files and recover after a crash?
+- **Input files** — Open. When can the original upload be removed?
+- **Intermediate files** — Open. When can completed step outputs and incomplete writes be removed?
+- **Output files** — Open. How is the retention period configured, and when is the final result deleted?
 
-## Progress Tracking
+## 4. Progress Tracking
 
-**Open.** What progress can each step measure, how often should it be persisted, and what overhead does reporting add?
+- **Approach chosen** — Open. What progress can each step measure?
+- **Granularity** — Open. How often is progress recorded and made visible to clients?
+- **Trade-offs** — Open. What reporting overhead is acceptable for that level of visibility?
 
-## One Thing I Would Do Differently With More Time
+## 5. One Thing I Would Do Differently With More Time
 
 **Open until implementation review.** Which simplification had the most significant observed cost, and what change would address it?

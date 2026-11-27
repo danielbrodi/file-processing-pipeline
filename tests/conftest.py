@@ -29,11 +29,13 @@ class Service:
         self.children = []
 
     def start(self, module, *args, pass_fds=()):
-        child = subprocess.Popen(
-            [sys.executable, "-m", module, *args],
-            env={**os.environ, "PIPELINE_DATA": str(self.data)},
-            pass_fds=pass_fds,
-        )
+        with (self.data / "events.jsonl").open("a") as events:
+            child = subprocess.Popen(
+                [sys.executable, "-m", module, *args],
+                env={**os.environ, "PIPELINE_DATA": str(self.data)},
+                pass_fds=pass_fds,
+                stdout=events,
+            )
         self.children.append(child)
         return child
 
@@ -68,7 +70,7 @@ class Service:
             status = self.client.get(url).raise_for_status().json()
             if status["state"] == state:
                 return status
-            assert status["state"] not in {"COMPLETED", "FAILED"}, status
+            assert status["state"] not in {"COMPLETED", "FAILED", "CANCELLED"}, status
 
         return until(reached_state, timeout=60)
 

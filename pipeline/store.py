@@ -9,6 +9,8 @@ from typing import NamedTuple
 
 import simplejson
 
+from pipeline.events import log_event
+
 DATA = Path(os.environ.get("PIPELINE_DATA", "/data"))
 
 
@@ -50,6 +52,7 @@ def initialize():
         """)
         db.execute("CREATE INDEX IF NOT EXISTS queued ON jobs(state, created_at)")
         columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        needs_job_times = "started_at" not in columns
         if "owner_id" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN owner_id TEXT")
         if "input_format" not in columns:
@@ -69,6 +72,22 @@ def initialize():
                     WHEN json_extract(definition, '$.step') = 'validate' THEN 'csv'
                     ELSE 'json' END
                 WHERE input_file IS NOT NULL
+            """)
+        if "progress_percent" not in columns:
+            db.execute("ALTER TABLE steps ADD COLUMN progress_percent INTEGER")
+            db.execute("UPDATE steps SET progress_percent = 100 WHERE state = 'COMPLETED'")
+        if needs_job_times:
+            db.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT")
+            db.execute("ALTER TABLE jobs ADD COLUMN finished_at TEXT")
+            db.execute("""
+                UPDATE jobs SET started_at = s.started_at FROM steps s
+                WHERE jobs.id = s.job_id AND s.position = 0 AND s.attempts = 1
+            """)
+            db.execute("""
+                UPDATE jobs SET finished_at = (
+                    SELECT finished_at FROM steps WHERE job_id = jobs.id AND state = jobs.state
+                    ORDER BY position DESC LIMIT 1
+                ) WHERE state IN ('COMPLETED', 'FAILED')
             """)
 
 
@@ -122,8 +141,9 @@ def create_ordered_steps(db, *, legacy):
 def enqueue(job_id, owner_id, input_file, original_name, size, steps, input_format="csv"):
     with database() as db:
         db.execute(
-            "INSERT INTO jobs(id, owner_id, input_file, original_name, input_bytes, input_format) VALUES (?, ?, ?, ?, ?, ?)",
-            (job_id, owner_id, input_file, original_name, size, input_format),
+            """INSERT INTO jobs(id, owner_id, input_file, original_name, input_bytes, input_format, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (job_id, owner_id, input_file, original_name, size, input_format, datetime.now(UTC).isoformat()),
         )
         db.executemany("INSERT INTO steps(job_id, position, definition) VALUES (?, ?, ?)",
                        ((job_id, i, simplejson.dumps(step, use_decimal=True)) for i, step in enumerate(steps)))
@@ -136,20 +156,57 @@ def lookup(job_id, owner_id):
         if job is None:
             return None
         steps = db.execute("""
-            SELECT position, definition, state, attempts, error FROM steps
+            SELECT position, definition, state, attempts, error, started_at, finished_at, progress_percent FROM steps
             WHERE job_id = ? ORDER BY position
         """, (job_id,)).fetchall()
         return {**job, "steps": steps}
 
 
-def fail(db, job_id, position, error):
-    db.execute("UPDATE steps SET state = 'FAILED', error = ?, finished_at = ? WHERE job_id = ? AND position = ?",
-               (error, datetime.now(UTC).isoformat(), job_id, position))
+def cancel(job_id, owner_id):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job = db.execute("SELECT state FROM jobs WHERE id = ? AND owner_id = ?", (job_id, owner_id)).fetchone()
+        if job is None or job["state"] not in ("PENDING", "PROCESSING"):
+            return job["state"] if job else None
+        finished = datetime.now(UTC).isoformat()
+        db.execute("UPDATE jobs SET state = 'CANCELLED', finished_at = ? WHERE id = ?", (finished, job_id))
+        db.execute("""
+            UPDATE steps SET state = 'SKIPPED', finished_at = CASE WHEN state = 'RUNNING' THEN ? END
+            WHERE job_id = ? AND state IN ('PENDING', 'RUNNING')
+        """, (finished, job_id))
+        return "CANCELLED"
+
+
+class InactiveAttempt(Exception):
+    """Cancellation or another claim won the transaction."""
+
+
+# Every transition out of PROCESSING changes the RUNNING step in the same transaction.
+ACTIVE_STEP = "job_id = ? AND position = ? AND attempts = ? AND state = 'RUNNING'"
+
+
+def check_attempt(step, percent=None):
+    key = step.job_id, step.position, step.attempt
+    with database() as db:
+        if percent is None:
+            active = db.execute(f"SELECT 1 FROM steps WHERE {ACTIVE_STEP}", key).fetchone()
+        else:
+            active = db.execute(f"UPDATE steps SET progress_percent = ? WHERE {ACTIVE_STEP}", (percent, *key)).rowcount
+        if not active:
+            raise InactiveAttempt
+
+
+def fail(db, job_id, position, attempt, error):
+    finished = datetime.now(UTC).isoformat()
+    changed = db.execute(f"UPDATE steps SET state = 'FAILED', error = ?, finished_at = ? WHERE {ACTIVE_STEP}",
+                         (error, finished, job_id, position, attempt)).rowcount
+    if not changed:
+        raise InactiveAttempt
     db.execute("""
         UPDATE steps SET state = 'SKIPPED'
         WHERE job_id = ? AND position > ? AND state = 'PENDING'
     """, (job_id, position))
-    db.execute("UPDATE jobs SET state = 'FAILED', result_file = NULL WHERE id = ?", (job_id,))
+    db.execute("UPDATE jobs SET state = 'FAILED', finished_at = ? WHERE id = ?", (finished, job_id))
 
 
 def start_step(db, job_id, position, started_at):
@@ -164,13 +221,13 @@ def start_step(db, job_id, position, started_at):
         """, (job_id, position - 1)).fetchone()
     row = db.execute("""
         UPDATE steps SET state = 'RUNNING', attempts = attempts + 1, started_at = ?,
-            input_file = ?, input_format = ? WHERE job_id = ? AND position = ? RETURNING attempts
+            input_file = ?, input_format = ?, progress_percent = NULL WHERE job_id = ? AND position = ? RETURNING attempts
     """, (started_at, *source, job_id, position)).fetchone()
     definition = simplejson.loads(step["definition"], use_decimal=True)
     return ClaimedStep(job_id, source[0], position, definition["step"], row["attempts"], source[1], definition["params"])
 
 
-def claim():
+def claim(max_attempts=2):
     """Called only by the lock holder, between jobs."""
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -181,33 +238,44 @@ def claim():
             WHERE j.state = 'PROCESSING' AND s.state = 'RUNNING'
         """).fetchone()
         if active is not None:
-            if active["attempts"] < 2:
+            if active["attempts"] < max_attempts:
                 return start_step(db, active["id"], active["position"], datetime.now(UTC).isoformat())
             name = simplejson.loads(active["definition"], use_decimal=True)["step"]
             operation = {"validate": "Validation", "transform": "Transform", "convert": "Conversion",
                          "compress": "Compression", "decompress": "Extraction"}[name]
-            fail(db, active["id"], active["position"], f"{operation} interrupted on both attempts")
+            count = active["attempts"]
+            unit = "attempt" if count == 1 else "attempts"
+            reason = "on both attempts" if count == 2 else f"after {count} {unit}"
+            fail(db, active["id"], active["position"], count, f"{operation} interrupted {reason}")
 
         job = db.execute("""
             SELECT id FROM jobs WHERE state = 'PENDING' ORDER BY created_at, rowid LIMIT 1
         """).fetchone()
-        if job is None:
-            return None
-        db.execute("UPDATE jobs SET state = 'PROCESSING' WHERE id = ?", (job["id"],))
-        return start_step(db, job["id"], 0, datetime.now(UTC).isoformat())
+        claimed = None
+        if job is not None:
+            started = datetime.now(UTC).isoformat()
+            db.execute("UPDATE jobs SET state = 'PROCESSING', started_at = ? WHERE id = ?", (started, job["id"]))
+            claimed = start_step(db, job["id"], 0, started)
+
+    if active is not None:
+        log_event("step_failed", active["id"], position=active["position"], step=name, attempt=count, cause="interruption")
+    return claimed
 
 
 def complete_step(step, output_file, output_format, validated_bytes=None):
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         handoff_at = datetime.now(UTC).isoformat()
-        db.execute("""
+        changed = db.execute(f"""
             UPDATE steps SET state = 'COMPLETED', output_file = ?, output_format = ?, finished_at = ?,
-                validated_type = ?, validated_bytes = ?
-            WHERE job_id = ? AND position = ?
+                validated_type = ?, validated_bytes = ?, progress_percent = 100
+            WHERE {ACTIVE_STEP}
         """, (output_file, output_format, handoff_at, step.input_format if validated_bytes is not None else None,
-              validated_bytes, step.job_id, step.position))
+              validated_bytes, step.job_id, step.position, step.attempt)).rowcount
+        if not changed:
+            raise InactiveAttempt
         next_position = step.position + 1
         if db.execute("SELECT 1 FROM steps WHERE job_id = ? AND position = ?", (step.job_id, next_position)).fetchone():
             return start_step(db, step.job_id, next_position, handoff_at)
-        db.execute("UPDATE jobs SET state = 'COMPLETED', result_file = ?, result_format = ? WHERE id = ?",
-                   (output_file, output_format, step.job_id))
+        db.execute("UPDATE jobs SET state = 'COMPLETED', result_file = ?, result_format = ?, finished_at = ? WHERE id = ?",
+                   (output_file, output_format, handoff_at, step.job_id))

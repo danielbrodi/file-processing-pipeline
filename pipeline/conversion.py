@@ -1,4 +1,5 @@
 import csv
+import io
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -6,6 +7,7 @@ from pathlib import Path
 import ijson
 import simplejson
 
+from pipeline.progress import open_input
 from pipeline.steps import transform_header, transform_records
 
 MAX_FILE_BYTES = 100_000_000
@@ -21,10 +23,11 @@ def read_header(reader):
     return header
 
 
-def check_csv(path: Path):
+def check_csv(path: Path, progress=None):
     # The decoder can read ahead into data rows. Invalid bytes in the header
     # become nonprintable surrogates, while later bytes are checked by the worker.
-    with path.open(encoding="utf-8-sig", errors="surrogateescape", newline="") as source:
+    with io.TextIOWrapper(open_input(path, progress, measure=False), encoding="utf-8-sig",
+                          errors="surrogateescape", newline="") as source:
         read_header(csv.reader(source, strict=True))
 
 
@@ -35,8 +38,8 @@ def checked_rows(reader, width):
         yield row
 
 
-def check_json(path):
-    with path.open("rb") as source:
+def check_json(path, progress=None):
+    with open_input(path, progress, measure=False) as source:
         for chunk in iter(lambda: source.read(65536), b""):
             prefix = chunk.lstrip(b" \t\r\n")
             if prefix:
@@ -74,19 +77,25 @@ def json_records(source):
 
 
 @contextmanager
-def open_records(path, input_format):
-    if input_format == "json":
-        with path.open("rb") as source:
-            yield None, json_records(source)
-    else:
-        with path.open(encoding="utf-8-sig", newline="") as source:
-            reader = csv.reader(source, strict=True)
-            header = read_header(reader)
-            yield header, (dict(zip(header, row)) for row in checked_rows(reader, len(header)))
+def open_records(path, input_format, progress=None):
+    def checked(records):
+        for record in records:
+            if progress is not None:
+                progress.checkpoint()
+            yield record
+
+    with open_input(path, progress) as raw:
+        if input_format == "json":
+            yield None, checked(json_records(raw))
+        else:
+            with io.TextIOWrapper(raw, encoding="utf-8-sig", newline="") as source:
+                reader = csv.reader(source, strict=True)
+                header = read_header(reader)
+                yield header, checked(dict(zip(header, row)) for row in checked_rows(reader, len(header)))
 
 
-def validate(path, input_format):
-    with open_records(path, input_format) as (_, records):
+def validate(path, input_format, progress=None):
+    with open_records(path, input_format, progress) as (_, records):
         for _ in records:
             pass
     return path.stat().st_size
@@ -133,8 +142,8 @@ def write_csv(output, header, records):
         writer.writerow(csv_cell(record[key]) for key in header)
 
 
-def write_records(source_path, output_path, input_format, output_format, params=None):
-    with (open_records(source_path, input_format) as (header, records),
+def write_records(source_path, output_path, input_format, output_format, params=None, progress=None):
+    with (open_records(source_path, input_format, progress) as (header, records),
           output_path.open("x", encoding="utf-8", newline="") as output):
         if params is not None:
             if header is not None:

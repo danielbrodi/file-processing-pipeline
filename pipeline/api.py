@@ -15,6 +15,8 @@ from pipeline import store
 from pipeline.archives import check_zip_signature
 from pipeline.auth import Owner, configured_keys
 from pipeline.conversion import MAX_FILE_BYTES, check_csv, check_json, sync_directory
+from pipeline.events import log_event
+from pipeline.status import job_status
 from pipeline.steps import checked_steps
 
 MEDIA_TYPES = {"csv": "text/csv", "json": "application/json", "csv.gz": "application/gzip", "json.gz": "application/gzip"}
@@ -112,6 +114,7 @@ async def submit(request: Request, owner: Owner):
         await run_in_threadpool(publish_input, job_id, owner, temporary, name, size, input_format, steps)
     finally:
         temporary.unlink(missing_ok=True)
+    log_event("job_accepted", job_id)
     return {"id": job_id, "status_url": f"/jobs/{job_id}"}
 
 
@@ -124,22 +127,19 @@ def find_job(job_id, owner):
 
 @app.get("/jobs/{job_id}")
 def status(job_id: str, owner: Owner):
-    job = find_job(job_id, owner)
-    steps = [
-        {**simplejson.loads(row["definition"], use_decimal=True), "state": row["state"],
-         "attempts": row["attempts"], "error": row["error"]}
-        for row in job["steps"]
-    ]
-    response = {
-        "id": job_id,
-        "state": job["state"],
-        "steps": steps,
-        "current_step_index": next((row["position"] for row in job["steps"] if row["state"] == "RUNNING"), None),
-        "result_url": f"/jobs/{job_id}/result" if job["state"] == "COMPLETED" else None,
-    }
-    if len(steps) == 1:
-        response["step"] = steps[0]
+    response = job_status(find_job(job_id, owner))
     return Response(simplejson.dumps(response, use_decimal=True), media_type="application/json")
+
+
+@app.post("/jobs/{job_id}/cancel")
+def cancel(job_id: str, owner: Owner):
+    outcome = store.cancel(job_id, owner)
+    if outcome is None:
+        raise HTTPException(404, "Unknown job")
+    if outcome != "CANCELLED":
+        raise HTTPException(409, f"Job already {outcome}")
+    log_event("job_cancelled", job_id)
+    return status(job_id, owner)
 
 
 @app.get("/jobs/{job_id}/result")

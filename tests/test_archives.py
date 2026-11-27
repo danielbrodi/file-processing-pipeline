@@ -122,16 +122,16 @@ def test_expansion_limit_and_cleanup_order(service, monkeypatch):
     partial = service.data / over.rsplit("/", 1)[1] / "step-0.attempt-1.csv"
     extract_zip, fail = archives.extract_zip, worker.store.fail
 
-    def observe_partial(source, destination, fmt, cap):
+    def observe_partial(source, destination, fmt, cap, progress):
         try:
-            extract_zip(source, destination, fmt, cap)
+            extract_zip(source, destination, fmt, cap, progress)
         except ValueError:
             assert destination == partial and partial.stat().st_size == archives.CHUNK_BYTES
             raise
 
-    def fail_after_cleanup(db, job_id, position, error):
+    def fail_after_cleanup(db, job_id, position, attempt, error):
         assert not partial.exists()
-        fail(db, job_id, position, error)
+        fail(db, job_id, position, attempt, error)
 
     monkeypatch.setattr(archives, "extract_zip", observe_partial)
     monkeypatch.setattr(worker.store, "fail", fail_after_cleanup)

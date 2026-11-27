@@ -40,6 +40,28 @@ def file_record(path):
         return db.execute("SELECT * FROM files WHERE path = ?", (path,)).fetchone()
 
 
+@pytest.mark.parametrize("fmt,data", [
+    ("csv", b'sku,label\r\n0017,"green, tea"\r\n'),
+    ("json", b'[ { "sku": "0017", "label": "green tea" } ]\n'),
+])
+def test_standalone_validation_retains_original_upload(timed, api_keys, fmt, data):
+    url = submit_file(timed, data, fmt, [validate_as(fmt)])
+    timed.start("tests.retention_service")
+    done = timed.wait_state(url, "COMPLETED")
+    step, = done["steps"]
+    assert step["step"] == "validate" and step["state"] == "COMPLETED"
+    stored, = stored_steps(timed.data, done["id"])
+    assert stored["input_file"] == stored["output_file"] == f"{done['id']}.{fmt}"
+    assert (stored["validated_type"], stored["validated_bytes"]) == (fmt, len(data))
+    result = done["result_url"]
+    clock(timed, 29)
+    assert timed.client.get(result).raise_for_status().content == data
+    other_owner = {"Authorization": f"Bearer {api_keys['owner-b']}"}
+    assert timed.client.get(result, headers=other_owner).status_code == 404
+    clock(timed, 30)
+    assert timed.client.get(result).status_code == 410
+
+
 def test_contacts_retention_and_metadata(timed, api_keys):
     service = timed
     examples = Path(__file__).resolve().parents[1] / "examples"

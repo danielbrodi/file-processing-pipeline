@@ -12,7 +12,7 @@ import pytest
 from pipeline import store
 from pipeline.config import webhook_endpoints
 from tests.conftest import until
-from tests.test_jobs import CONVERT, CSV_A, stored_steps
+from tests.test_jobs import CONVERT, CSV_A, VALIDATE, stored_steps
 from tests.test_retention import BASE, clock, file_record, timed
 from tests.test_transforms import post, submit
 
@@ -169,6 +169,7 @@ def test_hold_and_terminal_window(receiver, timed, monkeypatch, response_code, t
 def test_destination_admission_and_redirect(receiver, service, monkeypatch):
     with local_receiver() as other:
         for steps in ([notify(receiver.endpoint)], [notify(receiver.endpoint), CONVERT],
+                      [VALIDATE, notify(receiver.endpoint)],
                       [CONVERT, notify(receiver.endpoint + "2")], [CONVERT, notify(other.endpoint)]):
             assert post(service, CSV_A, "csv", steps).status_code == 422
         monkeypatch.setattr(store, "DATA", service.data)

@@ -41,6 +41,8 @@ def checked_steps(definition, input_format, endpoints):
         if name == "notify":
             if position != len(steps) - 1 or not names:
                 raise ValueError("notify must follow the file steps")
+            if names == ["validate"]:
+                raise ValueError("notify cannot directly follow standalone validation")
             if (params.keys() != {"webhook_url"} or not isinstance(params["webhook_url"], str)
                     or params["webhook_url"] not in endpoints):
                 raise ValueError("notify requires an approved webhook endpoint")
@@ -68,7 +70,7 @@ def checked_steps(definition, input_format, endpoints):
             raise ValueError(f"Unsupported step or params for {input_format} input")
         names.append(name)
     ordered = [name for name in ("decompress", "validate", "transform", "convert", "compress") if name in names]
-    if names == ["validate"] or names != ordered:
+    if names != ordered:
         raise ValueError("Expected steps in order: decompress, validate, transform, convert, compress")
     return steps
 

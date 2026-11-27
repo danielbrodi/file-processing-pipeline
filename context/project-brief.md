@@ -12,7 +12,7 @@ The release supports chaining all five step types. The first milestone delivered
 
 | Step | Behavior |
 | --- | --- |
-| Validate | Check that the contents match the expected format, detect corruption, and extract metadata such as size and type. |
+| Validate | Check the expected format, detect malformed records, and record size and type. A validation-only CSV or JSON job publishes the original upload on success. |
 | Transform | For CSV and JSON, filter rows or records by criteria, select columns or fields, and apply simple value transformations such as uppercase, lowercase, and trim. |
 | Convert | Convert CSV to JSON and JSON to CSV. Allow the conversion logic to be extended to other formats. |
 | Compress or decompress | Support gzip compression and ZIP extraction. |

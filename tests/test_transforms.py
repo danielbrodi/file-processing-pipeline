@@ -99,6 +99,23 @@ def test_csv_transform_quoted_multiline_and_chain(service):
     assert download(service, url, "json").json() == [{"label": "green,\ntea", "sku": "0017"}]
 
 
+def test_json_to_csv_header_round_trip(service):
+    rows = [{" sku ": "0017", "label,short": "green"}, {"label,short": "black", " sku ": "0042"}]
+    service.worker()
+    url = submit(service, simplejson.dumps(rows).encode(), "json", [convert_to("csv")])
+    result = download(service, url, "csv")
+    assert csv_rows(result) == [[" sku ", "label,short"], ["0017", "green"], ["0042", "black"]]
+    url = submit(service, result.content, "csv", [convert_to("json")])
+    assert download(service, url, "json").json() == rows
+
+
+def test_json_transform_preserves_blank_key(service):
+    service.worker()
+    step = transform(operations=[{"field": "label", "op": "trim"}])
+    url = submit(service, b'[{" ":"kept","label":" tea "}]', "json", [step])
+    assert download(service, url, "json").json() == [{" ": "kept", "label": "tea"}]
+
+
 def test_json_scalars_headers_and_number_precision(service):
     exact = Decimal("1234567890.12345678901234567890123456789")
     large = 10**80 + 1
@@ -146,6 +163,10 @@ def test_filter_types_and_empty_outputs(service):
     (b'[42]', validate_as("json"), ("Record 1", "flat")),
     (b'[{"a":1},{"a":', validate_as("json"), ()),
     (b'[{"a":1}] trailing', validate_as("json"), ()),
+    (b'[{}]', convert_to("csv"), ("CSV", "header")),
+    (b'[{"":1}]', convert_to("csv"), ("CSV", "header")),
+    (b'[{"   ":1}]', convert_to("csv"), ("CSV", "header")),
+    (br'[{"valid":1,"bad\nkey":2}]', convert_to("csv"), ("CSV", "header")),
     (b'[{"a":1},{"b":2}]', convert_to("csv"), ("convert", "'a'", "'b'")),
 ])
 def test_json_failed_step_has_no_download(service, data, step, reason):

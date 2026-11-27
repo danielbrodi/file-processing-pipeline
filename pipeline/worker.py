@@ -7,7 +7,8 @@ from decimal import DecimalException
 
 import ijson
 
-from pipeline import archives, store
+from pipeline import archives, retention, store
+from pipeline.cleanup import Maintenance
 from pipeline.config import positive_setting
 from pipeline.conversion import sync_directory, validate, write_records
 from pipeline.events import log_event
@@ -36,18 +37,13 @@ def process(step, expanded_limit):
     fields = {"position": step.position, "step": step.name, "attempt": step.attempt}
     log_event("step_started" if step.attempt == 1 else "step_retried", step.job_id, **fields)
     source = store.DATA / step.input_file
-    output_format = step.params.get("output_format", step.input_format)
-    output = None
-    if step.name == "compress":
-        output_format += ".gz"
-    if step.name in ("compress", "decompress"):
-        output = store.DATA / step.job_id / f"step-{step.position}.attempt-{step.attempt}.{output_format}"
-    elif step.name != "validate":
-        output = store.DATA / f"{step.job_id}.step-{step.position}.attempt-{step.attempt}.{output_format}"
+    output_file, output_format = retention.attempt_output(step)
+    output = None if step.name == "validate" else store.DATA / output_file
 
     try:
         try:
             size = run_file_step(step, source, output, output_format, expanded_limit, AttemptProgress(step))
+            output_bytes = size if output is None else output.stat().st_size
         except (csv.Error, ijson.JSONError, DecimalException, ValueError, OSError, OverflowError,
                 zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError) as exc:
             if output is not None:
@@ -57,8 +53,7 @@ def process(step, expanded_limit):
             log_event("step_failed", step.job_id, **fields)
             return None
 
-        output_file = output.relative_to(store.DATA).as_posix() if output is not None else step.input_file
-        successor = store.complete_step(step, output_file, output_format, size)
+        successor = store.complete_step(step, output_file, output_format, size, output_bytes)
     except store.InactiveAttempt:
         if output is not None:
             output.unlink(missing_ok=True)
@@ -75,7 +70,12 @@ def run():
     with (store.DATA / "worker.lock").open("a") as lock:
         # A standby blocks here. Process exit releases the kernel lock even on SIGKILL.
         fcntl.flock(lock, fcntl.LOCK_EX)
+        maintenance = Maintenance()
+        next_batch = 0
         while True:
+            if time.monotonic() >= next_batch:
+                maintenance.batch()
+                next_batch = time.monotonic() + 1
             step = store.claim(max_attempts)
             if step is None:
                 time.sleep(0.2)

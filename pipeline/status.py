@@ -2,6 +2,8 @@ from datetime import UTC, datetime, timedelta
 
 import simplejson
 
+from pipeline import retention
+
 MILLISECOND = timedelta(milliseconds=1)
 
 
@@ -34,7 +36,9 @@ def job_status(job):
         "error": next((s["error"] for s in steps if s["state"] == "FAILED"), None),
         "steps": steps,
         "current_step_index": next((i for i, s in enumerate(steps) if s["state"] == "RUNNING"), None),
-        "result_url": f"/jobs/{job['id']}/result" if job["state"] == "COMPLETED" else None,
+        "result_url": f"/jobs/{job['id']}/result" if retention.available(job) else None,
+        "result_expires_at": (datetime.fromtimestamp(job["result_expires"], UTC).isoformat()
+                              if job["result_expires"] is not None else None),
     }
     if len(steps) == 1:
         response["step"] = steps[0]

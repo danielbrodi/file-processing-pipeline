@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 import simplejson
 
+from pipeline import retention
 from pipeline.events import log_event
 
 DATA = Path(os.environ.get("PIPELINE_DATA", "/data"))
@@ -89,6 +90,8 @@ def initialize():
                     ORDER BY position DESC LIMIT 1
                 ) WHERE state IN ('COMPLETED', 'FAILED')
             """)
+        retention.schema(db)
+    retention.migrate(database, DATA)
 
 
 def migrate_step_files(db, columns):
@@ -139,12 +142,15 @@ def create_ordered_steps(db, *, legacy):
 
 
 def enqueue(job_id, owner_id, input_file, original_name, size, steps, input_format="csv"):
+    created = datetime.now(UTC).isoformat()
     with database() as db:
         db.execute(
-            """INSERT INTO jobs(id, owner_id, input_file, original_name, input_bytes, input_format, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (job_id, owner_id, input_file, original_name, size, input_format, datetime.now(UTC).isoformat()),
+            """INSERT INTO jobs(id, owner_id, input_file, original_name, input_bytes, input_format, created_at, files_indexed)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
+            (job_id, owner_id, input_file, original_name, size, input_format, created),
         )
+        retention.record(db, job_id, input_file, input_format, size=size, name=original_name, created=created)
+        db.execute("DELETE FROM files WHERE path = ?", (job_id + ".upload",))
         db.executemany("INSERT INTO steps(job_id, position, definition) VALUES (?, ?, ?)",
                        ((job_id, i, simplejson.dumps(step, use_decimal=True)) for i, step in enumerate(steps)))
 
@@ -174,6 +180,7 @@ def cancel(job_id, owner_id):
             UPDATE steps SET state = 'SKIPPED', finished_at = CASE WHEN state = 'RUNNING' THEN ? END
             WHERE job_id = ? AND state IN ('PENDING', 'RUNNING')
         """, (finished, job_id))
+        retention.schedule_job(db, job_id)
         return "CANCELLED"
 
 
@@ -207,6 +214,7 @@ def fail(db, job_id, position, attempt, error):
         WHERE job_id = ? AND position > ? AND state = 'PENDING'
     """, (job_id, position))
     db.execute("UPDATE jobs SET state = 'FAILED', finished_at = ? WHERE id = ?", (finished, job_id))
+    retention.schedule_job(db, job_id)
 
 
 def start_step(db, job_id, position, started_at):
@@ -224,7 +232,11 @@ def start_step(db, job_id, position, started_at):
             input_file = ?, input_format = ?, progress_percent = NULL WHERE job_id = ? AND position = ? RETURNING attempts
     """, (started_at, *source, job_id, position)).fetchone()
     definition = simplejson.loads(step["definition"], use_decimal=True)
-    return ClaimedStep(job_id, source[0], position, definition["step"], row["attempts"], source[1], definition["params"])
+    claim = ClaimedStep(job_id, source[0], position, definition["step"], row["attempts"], source[1], definition["params"])
+    if claim.name != "validate":
+        path, fmt = retention.attempt_output(claim)
+        retention.record(db, job_id, path, fmt)
+    return claim
 
 
 def claim(max_attempts=2):
@@ -262,10 +274,11 @@ def claim(max_attempts=2):
     return claimed
 
 
-def complete_step(step, output_file, output_format, validated_bytes=None):
+def complete_step(step, output_file, output_format, validated_bytes=None, output_bytes=None):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        handoff_at = datetime.now(UTC).isoformat()
+        publication_time = retention.now()
+        handoff_at = datetime.fromtimestamp(publication_time, UTC).isoformat()
         changed = db.execute(f"""
             UPDATE steps SET state = 'COMPLETED', output_file = ?, output_format = ?, finished_at = ?,
                 validated_type = ?, validated_bytes = ?, progress_percent = 100
@@ -274,8 +287,12 @@ def complete_step(step, output_file, output_format, validated_bytes=None):
               validated_bytes, step.job_id, step.position, step.attempt)).rowcount
         if not changed:
             raise InactiveAttempt
+        retention.record(db, step.job_id, output_file, output_format, size=output_bytes,
+                         created=handoff_at if step.name != "validate" else None)
         next_position = step.position + 1
         if db.execute("SELECT 1 FROM steps WHERE job_id = ? AND position = ?", (step.job_id, next_position)).fetchone():
             return start_step(db, step.job_id, next_position, handoff_at)
-        db.execute("UPDATE jobs SET state = 'COMPLETED', result_file = ?, result_format = ?, finished_at = ? WHERE id = ?",
-                   (output_file, output_format, handoff_at, step.job_id))
+        db.execute("""UPDATE jobs SET state = 'COMPLETED', result_file = ?, result_format = ?,
+                   finished_at = ?, result_expires = ? WHERE id = ?""",
+                   (output_file, output_format, handoff_at, publication_time + retention.lifetime(), step.job_id))
+        retention.schedule_job(db, step.job_id)

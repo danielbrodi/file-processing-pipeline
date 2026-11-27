@@ -39,9 +39,9 @@ class Service:
         self.children.append(child)
         return child
 
-    def start_api(self):
+    def start_api(self, app="pipeline.api:app"):
         fd = self.listener.fileno()
-        self.api = self.start("uvicorn", "pipeline.api:app", "--fd", str(fd),
+        self.api = self.start("uvicorn", app, "--fd", str(fd),
                               "--log-level", "warning", pass_fds=(fd,))
 
         def ready():

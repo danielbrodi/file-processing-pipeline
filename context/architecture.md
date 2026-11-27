@@ -31,10 +31,20 @@ A crash during processing leaves the client seeing `PROCESSING` without a result
 
 ## Cancellation, progress and timing
 
-The API takes a short SQLite write lock, checks ownership and current state, then marks the job cancelled and its remaining steps skipped in one commit. The worker guards progress, failure and completion by the running step's job ID, position and attempt. Completion and handoff or publication share one transaction. Whichever transaction commits first determines what the owner can download. If the worker loses its claim it deletes only its generated attempt output. Validation passes the source through and has no attempt file to delete. Files left by process death are part of the retention slice.
+The API takes a short SQLite write lock, checks ownership and current state, then marks the job cancelled and its remaining steps skipped in one commit. The worker guards progress, failure and completion by the running step's job ID, position and attempt. Completion and handoff or publication share one transaction. Whichever transaction commits first determines what the owner can download. If the worker loses its claim it deletes only its generated attempt output. Validation passes the source through and has no attempt file to delete. Worker maintenance reclaims files left by process death after terminal state.
 
 The worker checks the claim during streaming. Progress uses input bytes for records and gzip, or member bytes written during extraction. Memory-only checkpoints limit SQLite checks to one per 250 ms and changed percentage writes to one per second. A blocked filesystem call can delay the next checkpoint. API and worker emit JSON lifecycle events with the same `job_id`. Worker step events include position and attempt.
 
 On upgrade, a first step's start is a known job start only when it has exactly one attempt. A terminal step's recorded finish gives the job finish. Missing historical times and in-flight percentages stay null. A completed step reports 100 percent. [Store](../pipeline/store.py) · [Status](../pipeline/status.py) · [Cancellation tests](../tests/test_cancellation.py)
 
 When conversion raises a write error, the worker deletes the current attempt's output before it opens the transaction to record the failure. The [disk-full regression test](../tests/test_jobs.py) checks this order with a simulated write error and verifies the result endpoint returns `409`.
+
+## Retention and restartable deletion
+
+The API holds one of 32 shared upload locks from before reserving the temporary path through enqueue. Waiting for a stripe runs in the thread pool. The API reserves the final path before rename. Enqueue binds it to the job and retires the temporary reservation. Cleanup must acquire the matching exclusive lock without waiting and recheck the file's uses before collecting it. Process death releases the lock.
+
+The worker registers attempt paths during claim. The terminal transaction schedules each file according to all jobs that use it. Only the worker holding the process lock performs cleanup, between jobs or while idle. When the API cancels a running job, a standby cannot race the still-running writer to delete its input or output. After worker death the replacement can resume reclamation. File I/O runs outside the deletion transactions.
+
+The download response pins a Linux file descriptor, checks expiry at admission, and serves range and full responses through `/proc/self/fd` for the lifetime of the response. A stalled download can finish after unlink. Status and new downloads enforce the deadline even while physical cleanup is delayed. Milestone 3 can extend the job's effective deadline and reschedule its file in the same transaction that records a delivery hold.
+
+During upgrade both services finish backfilling job references before serving or collecting. They read jobs in pages, gather available sizes outside the write transaction, and use one persisted upgrade timestamp. The worker also inventories older generated names in bounded batches. A restart during this one-time directory pass can revisit entries safely. Subsequent maintenance uses the indexed due time. [File records](../pipeline/retention.py) · [Cleanup](../pipeline/cleanup.py) · [Integration tests](../tests/test_retention.py)

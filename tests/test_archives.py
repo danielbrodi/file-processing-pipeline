@@ -105,7 +105,7 @@ def test_extract_failure_and_admission(service):
         assert failed["state"] == "FAILED" and reason in failed["error"]
         assert (skipped["state"], skipped["attempts"]) == ("SKIPPED", 0)
         assert status["result_url"] is None and service.client.get(url + "/result").status_code == 409
-        assert not list((service.data / status["id"]).iterdir())
+        assert not list((service.data / status["id"]).glob("*"))
 
 
 def test_expansion_limit_and_cleanup_order(service, monkeypatch):

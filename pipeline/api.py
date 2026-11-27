@@ -12,14 +12,16 @@ from multipart import MultipartError, MultipartSegment, PushMultipartParser, par
 from starlette.concurrency import run_in_threadpool
 
 from pipeline import store
+from pipeline.archives import check_zip_signature
 from pipeline.auth import Owner, configured_keys
 from pipeline.conversion import MAX_FILE_BYTES, check_csv, check_json, sync_directory
 from pipeline.steps import checked_steps
 
-MEDIA_TYPES = {"csv": "text/csv", "json": "application/json"}
+MEDIA_TYPES = {"csv": "text/csv", "json": "application/json", "csv.gz": "application/gzip", "json.gz": "application/gzip"}
 UPLOAD_TYPES = {
     "csv": {None, "text/csv", "application/csv", "text/plain", "application/octet-stream", "application/vnd.ms-excel"},
     "json": {None, "application/json", "text/plain", "application/octet-stream"},
+    "zip": {None, "application/zip", "application/x-zip-compressed", "application/octet-stream"},
 }
 
 
@@ -60,7 +62,7 @@ async def receive_upload(request, output):
                             name = event.filename
                             input_format = Path(name or "").suffix.lower().lstrip(".")
                             if input_format not in UPLOAD_TYPES or event.content_type not in UPLOAD_TYPES[input_format]:
-                                raise HTTPException(415, "Upload a CSV or JSON file with a compatible media type")
+                                raise HTTPException(415, "Upload a CSV, JSON, or ZIP file with a compatible media type")
                     elif event and field == "file":
                         size += len(event)
                         if size > MAX_FILE_BYTES:
@@ -88,10 +90,8 @@ async def receive_upload(request, output):
 
 def publish_input(job_id, owner, temporary, name, size, input_format, steps):
     try:
-        if input_format == "csv":
-            check_csv(temporary)
-        else:
-            check_json(temporary)
+        check = {"csv": check_csv, "json": check_json, "zip": check_zip_signature}[input_format]
+        check(temporary)
     except (csv.Error, ValueError) as exc:
         raise HTTPException(415, f"Invalid {input_format.upper()} input: {exc}") from exc
     input_file = f"{job_id}.{input_format}"

@@ -184,7 +184,8 @@ def claim():
             if active["attempts"] < 2:
                 return start_step(db, active["id"], active["position"], datetime.now(UTC).isoformat())
             name = simplejson.loads(active["definition"], use_decimal=True)["step"]
-            operation = {"validate": "Validation", "transform": "Transform", "convert": "Conversion"}[name]
+            operation = {"validate": "Validation", "transform": "Transform", "convert": "Conversion",
+                         "compress": "Compression", "decompress": "Extraction"}[name]
             fail(db, active["id"], active["position"], f"{operation} interrupted on both attempts")
 
         job = db.execute("""

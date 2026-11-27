@@ -22,7 +22,7 @@ def validate_as(fmt):
 
 
 def post(service, data, fmt, steps):
-    media = {"csv": "text/csv", "json": "application/json"}[fmt]
+    media = {"csv": "text/csv", "json": "application/json", "zip": "application/zip"}[fmt]
     return service.client.post("/jobs", files={
         "file": (f"products.{fmt}", data, media),
         "pipeline": (None, simplejson.dumps({"pipeline": steps}, use_decimal=True)),
@@ -39,7 +39,8 @@ def download(service, url, fmt):
     done = service.wait_state(url, "COMPLETED")
     result = service.client.get(done["result_url"]).raise_for_status()
     assert result.headers["Content-Disposition"] == f'attachment; filename="{done["id"]}.{fmt}"'
-    assert result.headers["Content-Type"].split(";")[0] == {"csv": "text/csv", "json": "application/json"}[fmt]
+    media = {"csv": "text/csv", "json": "application/json", "csv.gz": "application/gzip", "json.gz": "application/gzip"}
+    assert result.headers["Content-Type"].split(";")[0] == media[fmt]
     return result
 
 

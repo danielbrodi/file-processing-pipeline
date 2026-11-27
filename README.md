@@ -1,6 +1,6 @@
 # File processing pipeline
 
-Upload CSV or a JSON array of flat objects. A pipeline can validate the input, transform records, and convert between CSV and JSON. Poll the job and download the final file with the same owner's bearer key.
+Upload CSV, a JSON array of flat objects, or a ZIP containing one CSV or JSON file. A pipeline can extract the input, validate and transform records, convert between CSV and JSON, and gzip the result. Poll the job and download the final file with the same owner's bearer key.
 
 ## Tech stack
 
@@ -85,6 +85,28 @@ sku,label
 - A JSON upload uses UTF-8 and a top-level array. Admission checks the opening bracket. The worker reads through EOF and requires flat objects with distinct keys and scalar values. JSON transforms preserve scalar types. JSON numbers in filters, status, and output retain their numeric value, including integers beyond 64 bits and exact decimals.
 - JSON-to-CSV uses the first object's key order. Later objects must have the same keys, in any order. Strings retain their contents, numbers use exact numeric text, booleans use `true` or `false`, and null produces an empty cell. CSV-to-JSON reads every cell as a string. Standard CSV quoting handles commas, quotes, and embedded newlines.
 - An empty JSON array converts to a zero-byte CSV because it carries no column names. A transform that filters out every record writes `[]` for JSON or the known header for CSV. A header-only CSV converts to `[]`. JSON downloads use `application/json` and the filename `<job-id>.json`.
+
+## Download gzip or extract a ZIP
+
+Submit the [four-step contacts pipeline](examples/contacts-gzip.json) with the sample CSV.
+
+```sh
+curl -sS -H "Authorization: Bearer $API_KEY" -F "file=@examples/contacts.csv;type=text/csv" -F "pipeline=<examples/contacts-gzip.json" http://127.0.0.1:8000/jobs
+```
+
+The worker validates the CSV, selects `name` and `email`, converts to JSON, then gzips the JSON bytes. Download the result URL as above. The attachment is `<job-id>.json.gz` with media type `application/gzip`. Gzip can also be the only step or follow CSV output, producing `<job-id>.csv.gz`.
+
+To download the CSV from an archive, send a `.zip` file with media type `application/zip` and this pipeline field.
+
+```json
+{"pipeline":[{"step":"decompress","params":{"algorithm":"zip","output_format":"csv"}}]}
+```
+
+The download is named `<job-id>.csv` and preserves the member's bytes. Use `"output_format":"json"` for a JSON member. Extraction must be first. Subsequent validation, transform, conversion, and final gzip steps consume the extracted format. Extraction checks the member suffix and CSV header or JSON array opening. Include a validation step to check every record.
+
+ZIP support covers ordinary single-disk archives with one regular data member, optional directories, and a central directory up to 64 KiB. Stored and deflated members are supported. Encrypted, ZIP64, special-file, and unsafe-path entries fail extraction. The worker chooses its own destination filename.
+
+Set `PIPELINE_MAX_EXPANDED_BYTES` to a positive integer in the Compose environment to change the worker's extraction limit (default 100,000,000). Recreate the worker to apply it. The limit counts member bytes during extraction. The separate upload limit remains 100,000,000 file bytes.
 
 ## Verify
 

@@ -1,4 +1,4 @@
-"""Test entry point that stops a real worker at a conversion boundary once."""
+"""Test entry point that pauses a real worker at a processing boundary."""
 
 import os
 import signal
@@ -23,10 +23,18 @@ def pause_validation(source, input_format):
     return original_validate(source, input_format)
 
 
+def pause_after_gzip(source, output):
+    original_gzip(source, output)
+    os.kill(os.getpid(), signal.SIGSTOP)
+
+
 if __name__ == "__main__":
     original_write = worker.write_records
     worker.write_records = pause_once
     if sys.argv[1] == "validation-entry":
         original_validate = worker.validate
         worker.validate = pause_validation
+    if sys.argv[1] == "after-gzip-write":
+        original_gzip = worker.archives.compress_gzip
+        worker.archives.compress_gzip = pause_after_gzip
     worker.run()

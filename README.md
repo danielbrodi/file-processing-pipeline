@@ -1,6 +1,6 @@
 # File processing pipeline
 
-Upload a CSV and a one-step conversion pipeline, then download the resulting JSON array by job ID. Column headers become keys and all values remain strings, including leading zeros. This milestone implements CSV to JSON.
+Upload a CSV, optionally validate it, and convert it to a downloadable JSON array. Column headers become keys and all values remain strings, including leading zeros.
 
 ## Tech stack
 
@@ -54,6 +54,16 @@ curl -sS -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8000/jobs/JOB_ID/r
 ```
 
 The example result is `[{"sku":"SKU-A","code":"0017"}]`. Uploads accept comma-delimited UTF-8 CSV (including a UTF-8 BOM) up to 100,000,000 file bytes with a `.csv` filename and a header of distinct, nonempty names. Quote fields containing commas or newlines. A malformed data row produces `FAILED` and an error in the step status.
+
+To validate before converting, use this JSON as the multipart `pipeline` field with the same CSV upload.
+
+```json
+{"pipeline":[{"step":"validate","params":{"expected_type":"csv"}},{"step":"convert","params":{"output_format":"json"}}]}
+```
+
+The API checks the header before acceptance. The worker validates the entire CSV and passes the saved file to conversion. Poll the same status URL for the ordered `steps` array. Its zero-based `current_step_index` is `0` during validation, `1` during conversion, and `null` whenever no step is running. Each entry includes the submitted step and parameters, state, attempts, and error. For a one-step job the legacy `step` field equals `steps[0]`.
+
+If validation fails, its entry gives the reason and conversion is `SKIPPED` with zero attempts. An interrupted step gets one retry. The result endpoint returns `409` until a completed job publishes its JSON.
 
 Missing or invalid keys receive `401`. A valid key for a different owner receives the same `404` as an unknown job ID, including when the file is ready.
 

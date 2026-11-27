@@ -72,12 +72,15 @@ async def receive_upload(request, output):
         pipeline = json.loads(definition)
     except (ValueError, RecursionError) as exc:
         raise HTTPException(422, "Pipeline must be valid JSON") from exc
-    if not name or pipeline != {"pipeline": [store.CONVERSION]}:
-        raise HTTPException(422, "Expected a CSV and one convert step with output_format json")
-    return name, size
+    if not name or pipeline not in (
+        {"pipeline": [store.CONVERSION]},
+        {"pipeline": [store.VALIDATION, store.CONVERSION]},
+    ):
+        raise HTTPException(422, "Expected a CSV and convert(json), optionally preceded by validate(csv)")
+    return name, size, pipeline["pipeline"]
 
 
-def publish_input(job_id, owner, temporary, name, size):
+def publish_input(job_id, owner, temporary, name, size, steps):
     try:
         check_csv(temporary)
     except (csv.Error, ValueError) as exc:
@@ -85,7 +88,7 @@ def publish_input(job_id, owner, temporary, name, size):
     input_file = f"{job_id}.csv"
     temporary.rename(store.DATA / input_file)
     sync_directory(store.DATA)
-    store.enqueue(job_id, owner, input_file, name, size)
+    store.enqueue(job_id, owner, input_file, name, size, steps)
 
 
 @app.post("/jobs", status_code=202)
@@ -94,10 +97,10 @@ async def submit(request: Request, owner: Owner):
     temporary = store.DATA / f"{job_id}.upload"
     try:
         with temporary.open("xb") as output:
-            name, size = await receive_upload(request, output)
+            name, size, steps = await receive_upload(request, output)
             await run_in_threadpool(output.flush)
             await run_in_threadpool(os.fsync, output.fileno())
-        await run_in_threadpool(publish_input, job_id, owner, temporary, name, size)
+        await run_in_threadpool(publish_input, job_id, owner, temporary, name, size, steps)
     finally:
         temporary.unlink(missing_ok=True)
     return {"id": job_id, "status_url": f"/jobs/{job_id}"}
@@ -113,13 +116,20 @@ def find_job(job_id, owner):
 @app.get("/jobs/{job_id}")
 def status(job_id: str, owner: Owner):
     job = find_job(job_id, owner)
-    return {
+    steps = [
+        {**json.loads(row["definition"]), "state": row["state"], "attempts": row["attempts"], "error": row["error"]}
+        for row in job["steps"]
+    ]
+    response = {
         "id": job_id,
         "state": job["state"],
-        "step": {**json.loads(job["definition"]), "state": job["step_state"],
-                 "attempts": job["attempts"], "error": job["error"]},
+        "steps": steps,
+        "current_step_index": next((row["position"] for row in job["steps"] if row["state"] == "RUNNING"), None),
         "result_url": f"/jobs/{job_id}/result" if job["state"] == "COMPLETED" else None,
     }
+    if len(steps) == 1:
+        response["step"] = steps[0]
+    return response
 
 
 @app.get("/jobs/{job_id}/result")

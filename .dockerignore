@@ -4,4 +4,6 @@
 !pipeline/**
 !tests/
 !tests/**
+!examples/
+!examples/**
 **/__pycache__

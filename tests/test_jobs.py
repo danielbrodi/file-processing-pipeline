@@ -1,5 +1,6 @@
 import errno
 import fcntl
+import json
 import signal
 import sqlite3
 from contextlib import closing
@@ -10,6 +11,9 @@ import httpx
 import pytest
 
 PIPELINE = '{"pipeline":[{"step":"convert","params":{"output_format":"json"}}]}'
+VALIDATE = {"step": "validate", "params": {"expected_type": "csv"}}
+CONVERT = {"step": "convert", "params": {"output_format": "json"}}
+CHAIN = json.dumps({"pipeline": [VALIDATE, CONVERT]})
 CSV_A = b"sku,code\nSKU-A,0017\n"
 CSV_B = b"sku,code\nSKU-B,0042\n"
 
@@ -21,8 +25,8 @@ def upload(client, csv=CSV_A, filename="inventory.csv", pipeline=PIPELINE):
     })
 
 
-def submit(client, csv=CSV_A):
-    response = upload(client, csv)
+def submit(client, csv=CSV_A, pipeline=PIPELINE):
+    response = upload(client, csv, pipeline=pipeline)
     assert response.status_code == 202, response.text
     job = response.json()
     assert job["status_url"] == f"/jobs/{job['id']}"
@@ -125,20 +129,20 @@ def test_disk_full_during_conversion(service, monkeypatch):
     job_id = url.rsplit("/", 1)[1]
     partial = service.data / f"{job_id}.attempt-1.json"
     monkeypatch.setattr(worker.store, "DATA", service.data)
-    finish = worker.store.finish
+    fail = worker.store.fail
 
     def fail_during_write(source, output):
         assert output == partial
         output.write_bytes(b'[{"sku":')
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    def finish_after_cleanup(db, job_id, *, error):
+    def fail_after_cleanup(db, job_id, position, error):
         if partial.exists():
             raise sqlite3.OperationalError("Failure update attempted while partial output still exists")
-        finish(db, job_id, error=error)
+        fail(db, job_id, position, error)
 
     monkeypatch.setattr(worker, "convert", fail_during_write)
-    monkeypatch.setattr(worker.store, "finish", finish_after_cleanup)
+    monkeypatch.setattr(worker.store, "fail", fail_after_cleanup)
     # Stop the real worker when it polls an empty queue after handling the job.
     with patch.object(worker.time, "sleep", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
         worker.run()
@@ -203,12 +207,12 @@ def test_existing_ownerless_job_is_inaccessible(tmp_path, monkeypatch):
             INSERT INTO jobs(id, input_file, original_name, input_bytes)
             VALUES ('old', 'old.csv', 'a.csv', 22)
         """)
-        db.execute("INSERT INTO steps(job_id, definition) VALUES ('old', '{}')")
+        db.execute("INSERT INTO steps(job_id, position, definition) VALUES ('old', 0, '{}')")
     store.initialize()
     assert store.lookup("old", "owner-a") is None
     with store.database() as db:
         assert db.execute("SELECT owner_id FROM jobs WHERE id = 'old'").fetchone()[0] is None
-    store.enqueue("new", "owner-a", "new.csv", "a.csv", 22)
+    store.enqueue("new", "owner-a", "new.csv", "a.csv", 22, [CONVERT])
     assert store.lookup("new", "owner-a")["state"] == "PENDING"
 
 
@@ -222,6 +226,152 @@ def test_rejected_uploads(service):
     ]:
         assert response.status_code == code, response.text
     assert_queue_empty(service)
+
+
+def step_status(definition, state, attempts, error=None):
+    return {**definition, "state": state, "attempts": attempts, "error": error}
+
+
+def test_validate_then_convert_reports_ordered_status(service):
+    csv = b'sku,code,note\r\nSKU-A,0017,"tea, green\nsecond line"\r\n'
+    url = submit(service.client, csv, CHAIN)
+    pending = service.client.get(url).raise_for_status().json()
+    job_id = pending["id"]
+    assert pending["state"] == "PENDING"
+    assert pending["steps"] == [step_status(VALIDATE, "PENDING", 0), step_status(CONVERT, "PENDING", 0)]
+    assert pending["current_step_index"] is None
+    with closing(sqlite3.connect(service.data / "jobs.sqlite3")) as db:
+        owner, path, name, size = db.execute("""
+            SELECT owner_id, input_file, original_name, input_bytes FROM jobs WHERE id = ?
+        """, (job_id,)).fetchone()
+        assert (owner, name, size) == ("owner-a", "inventory.csv", len(csv))
+        assert (service.data / path).read_bytes() == csv
+        positions = db.execute("SELECT position FROM steps WHERE job_id = ? ORDER BY position", (job_id,))
+        assert positions.fetchall() == [(0,), (1,)]
+
+    worker = service.worker("after-claim")
+    service.wait_stopped(worker)
+    assert service.client.get(url).raise_for_status().json() == {
+        "id": job_id, "state": "PROCESSING", "current_step_index": 1, "result_url": None,
+        "steps": [step_status(VALIDATE, "COMPLETED", 1), step_status(CONVERT, "RUNNING", 1)],
+    }
+    assert service.client.get(f"{url}/result").status_code == 409
+    with closing(sqlite3.connect(service.data / "jobs.sqlite3")) as db:
+        metadata = db.execute("SELECT validated_type, validated_bytes FROM steps WHERE job_id = ? AND position = 0",
+                              (job_id,)).fetchone()
+        assert metadata == ("csv", len(csv))
+
+    worker.send_signal(signal.SIGCONT)
+    done = service.wait_state(url, "COMPLETED")
+    assert done["current_step_index"] is None
+    assert done["steps"] == [step_status(VALIDATE, "COMPLETED", 1), step_status(CONVERT, "COMPLETED", 1)]
+    assert service.client.get(done["result_url"]).raise_for_status().json() == [
+        {"sku": "SKU-A", "code": "0017", "note": "tea, green\nsecond line"}
+    ]
+
+
+def assert_validation_failed(service, url, attempts, error):
+    status = service.wait_state(url, "FAILED")
+    assert status["steps"] == [step_status(VALIDATE, "FAILED", attempts, error), step_status(CONVERT, "SKIPPED", 0)]
+    assert status["current_step_index"] is None
+    assert status["result_url"] is None
+    assert service.client.get(f"{url}/result").status_code == 409
+    with closing(sqlite3.connect(service.data / "jobs.sqlite3")) as db:
+        assert db.execute("SELECT result_file FROM jobs WHERE id = ?", (status["id"],)).fetchone() == (None,)
+    assert not list(service.data.glob(f"{status['id']}.attempt-*.json"))
+
+
+def test_validation_failure_skips_conversion(service):
+    url = submit(service.client, CSV_A + b"only-one-field\n", CHAIN)
+    service.worker()
+    assert_validation_failed(service, url, 1, "CSV line 3: expected 2 fields, got 1")
+
+
+def test_invalid_utf8_in_data_fails_validation_after_acceptance(service):
+    url = submit(service.client, CSV_A + b"sku,\xff\n", CHAIN)
+    service.worker()
+    status = service.wait_state(url, "FAILED")
+    assert "utf-8" in status["steps"][0]["error"]
+    assert status["steps"][1] == step_status(CONVERT, "SKIPPED", 0)
+
+
+def test_validation_retry_exhaustion_skips_conversion(service):
+    url = submit(service.client, pipeline=CHAIN)
+    for attempt in (1, 2):
+        worker = service.worker("validation-entry")
+        service.wait_stopped(worker)
+        status = service.client.get(url).raise_for_status().json()
+        assert status["state"] == "PROCESSING"
+        assert status["current_step_index"] == 0
+        assert status["steps"] == [step_status(VALIDATE, "RUNNING", attempt), step_status(CONVERT, "PENDING", 0)]
+        worker.kill()
+        worker.wait(timeout=10)
+    service.worker()
+    assert_validation_failed(service, url, 2, "Validation interrupted on both attempts")
+
+
+def test_upload_rejects_invalid_pipeline_or_header(service):
+    for steps in ([CONVERT, VALIDATE], [VALIDATE], [{**VALIDATE, "params": {"expected_type": "json"}}, CONVERT]):
+        assert upload(service.client, pipeline=json.dumps({"pipeline": steps})).status_code == 422
+    for header in (b"sku,sku\n", b"sku,\xff\n"):
+        assert upload(service.client, header, pipeline=CHAIN).status_code == 415
+    assert_queue_empty(service)
+
+
+def test_single_step_example_remains_compatible(service):
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    url = submit(service.client, (examples / "inventory.csv").read_bytes(), (examples / "convert.json").read_text())
+    pending = service.client.get(url).raise_for_status().json()
+    assert pending["state"] == "PENDING"
+    assert pending["step"] == step_status(CONVERT, "PENDING", 0)
+    assert pending["result_url"] is None
+    service.worker()
+    done = service.wait_state(url, "COMPLETED")
+    assert done["step"] == done["steps"][0] == step_status(CONVERT, "COMPLETED", 1)
+    assert done["current_step_index"] is None
+    assert service.client.get(done["result_url"]).raise_for_status().json() == [{"sku": "SKU-A", "code": "0017"}]
+
+
+def test_migrated_jobs_preserve_status_and_owner_download(service, api_keys):
+    service.api.terminate()
+    service.api.wait(timeout=10)
+    # The jobs schema is unchanged. Recreate the milestone 1 steps table on this isolated volume.
+    with closing(sqlite3.connect(service.data / "jobs.sqlite3")) as db, db:
+        db.execute("DROP TABLE steps")
+        db.execute("""
+            CREATE TABLE steps (
+                job_id TEXT PRIMARY KEY REFERENCES jobs(id), definition TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'PENDING', attempts INTEGER NOT NULL DEFAULT 0, error TEXT
+            )
+        """)
+        for job_id, state, result_file, error in (
+            ("old-ok", "COMPLETED", "published.json", None), ("old-fail", "FAILED", None, "old error")
+        ):
+            db.execute("""
+                INSERT INTO jobs(id, owner_id, input_file, original_name, input_bytes, state, result_file)
+                VALUES (?, 'owner-a', 'saved.csv', 'original.csv', 42, ?, ?)
+            """, (job_id, state, result_file))
+            db.execute("INSERT INTO steps VALUES (?, ?, ?, 2, ?)", (job_id, json.dumps(CONVERT), state, error))
+    content = b'[{"code":"0017"}]\n'
+    (service.data / "published.json").write_bytes(content)
+    service.start_api()
+    service.api.terminate()
+    service.api.wait(timeout=10)
+    service.start_api()
+    with closing(sqlite3.connect(service.data / "jobs.sqlite3")) as db:
+        assert db.execute("SELECT job_id, position FROM steps ORDER BY job_id").fetchall() == [
+            ("old-fail", 0), ("old-ok", 0)
+        ]
+    for job_id, state, error in (("old-ok", "COMPLETED", None), ("old-fail", "FAILED", "old error")):
+        url = f"/jobs/{job_id}"
+        status = service.client.get(url).raise_for_status().json()
+        assert status["state"] == state
+        assert status["steps"] == [status["step"]] == [step_status(CONVERT, state, 2, error)]
+        assert status["current_step_index"] is None
+        for endpoint in (url, f"{url}/result"):
+            assert service.client.get(endpoint, headers={"Authorization": f"Bearer {api_keys['owner-b']}"}).status_code == 404
+    assert service.client.get("/jobs/old-ok/result").raise_for_status().content == content
+    assert service.client.get("/jobs/old-fail/result").status_code == 409
 
 
 def large_upload(client, size):

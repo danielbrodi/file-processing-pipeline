@@ -8,8 +8,8 @@
 
 ## 2. Step Failure Strategy
 
-- **Approach chosen** — Fail invalid CSV immediately and expose the conversion error. Retry an interrupted conversion once from its saved input under the original ID. Persist the attempt count at claim time so a second interruption becomes a visible failure.
-- **Why** — CSV conversion writes only to an attempt-specific file. Repeating it costs processing time but requires no proof that abandoned output was complete. The single active worker's process lock releases on exit, so a slow conversion keeps its claim.
+- **Approach chosen** — Reject invalid CSV headers during upload. A malformed later record fails the step reading it. Store its error, fail the job, and skip later pending steps in one transaction. Retry an interrupted step once from its saved input under the original ID. Persist its attempt count at claim time so a second interruption takes the same terminal failure path.
+- **Why** — Validation reads the saved CSV and leaves its bytes intact. Conversion writes only to an attempt-specific file. Repeating either step costs processing time but requires no proof that abandoned output was complete. The single active worker's process lock releases on exit, so a slow step keeps its claim.
 - **Partial progress** — Publish only the result referenced by the transaction that completed the job and step. An interrupted attempt's JSON may remain on disk. The [crash tests](tests/test_jobs.py) exercise death immediately after claim and immediately before the completion transaction. Webhook failure and retry behavior remain open.
 
 ## 3. File Cleanup Strategy
@@ -21,7 +21,7 @@
 
 ## 4. Progress Tracking
 
-- **Approach chosen** — The first milestone exposes the conversion state and attempt count at claim and completion or failure. Within-step percentages remain open.
+- **Approach chosen** — Report the state, attempts, and error of each step in submission order. Derive the current index from the running step in the same database snapshot. Completing validation and starting conversion in one transaction gives polling clients a consistent handoff. Within-step percentages remain open.
 - **Granularity** — Open. How often is progress recorded and made visible to clients?
 - **Trade-offs** — Open. What reporting overhead is acceptable for that level of visibility?
 

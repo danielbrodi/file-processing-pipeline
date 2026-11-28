@@ -7,25 +7,35 @@ import sys
 from pipeline import store, worker
 
 
+def stop_first_child():
+    # Children fork for each attempt. The marker makes this barrier one-shot
+    # across all attempts launched by this test supervisor.
+    try:
+        (store.DATA / f"pause-used-{os.getppid()}").touch(exist_ok=False)
+    except FileExistsError:
+        return
+    os.kill(os.getpid(), signal.SIGSTOP)
+
+
 def pause_once(source, output, input_format, output_format, params, progress):
     if params is not None:  # Allow a preceding transform to complete.
         return original_write(source, output, input_format, output_format, params, progress)
     worker.write_records = original_write
     if sys.argv[1] == "after-claim":
-        os.kill(os.getpid(), signal.SIGSTOP)
+        stop_first_child()
     original_write(source, output, input_format, output_format, params, progress)
     if sys.argv[1] == "after-write":
-        os.kill(os.getpid(), signal.SIGSTOP)
+        stop_first_child()
 
 
 def pause_validation(source, input_format, progress):
-    os.kill(os.getpid(), signal.SIGSTOP)
+    stop_first_child()
     return original_validate(source, input_format, progress)
 
 
 def pause_after_gzip(source, output, progress):
     original_gzip(source, output, progress)
-    os.kill(os.getpid(), signal.SIGSTOP)
+    stop_first_child()
 
 
 def pause_after_publish(*args):
@@ -49,7 +59,7 @@ class PauseDuringWork(worker.AttemptProgress):
             raise
         if not self.paused and self.reported and self.reported < 99:
             self.paused = True
-            os.kill(os.getpid(), signal.SIGSTOP)
+            stop_first_child()
 
 
 if __name__ == "__main__":

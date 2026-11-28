@@ -1,5 +1,4 @@
 import json
-import signal
 from datetime import datetime, timedelta
 
 import httpx
@@ -65,7 +64,7 @@ def test_cancel_races_publication(service, cancel_first, monkeypatch):
         assert finished["started_at"] == running["started_at"]
         assert finished["progress_percent"] == running["progress_percent"] and finished["error"] is None
         assert finished["finished_at"] == status["finished_at"] and finished["duration_ms"] >= 0
-        worker.send_signal(signal.SIGCONT)
+        service.continue_stopped(worker)
         until(lambda: not artifact.exists())
         assert client.get(url + "/result").status_code == 409
         monkeypatch.setattr(store, "DATA", service.data)
@@ -74,7 +73,7 @@ def test_cancel_races_publication(service, cancel_first, monkeypatch):
         saved = store.lookup(job_id, "owner-a")
         assert saved["result_file"] is None and stored_steps(service.data, job_id)[1]["output_file"] is None
     else:
-        worker.send_signal(signal.SIGCONT)
+        service.continue_stopped(worker)
         status = service.wait_state(url, "COMPLETED")
         assert client.post(url + "/cancel").status_code == 409
         assert client.get(status["result_url"]).raise_for_status().json() == [{"sku": "SKU-A", "code": "0017"}]
@@ -87,7 +86,8 @@ def test_cancel_races_publication(service, cancel_first, monkeypatch):
     assert client.get(previous["result_url"]).raise_for_status().content == CSV_A
 
 
-def test_cancel_during_conversion_accepts_another_upload(service):
+def test_cancel_during_conversion_accepts_another_upload(service, monkeypatch):
+    monkeypatch.setenv("PIPELINE_FILE_WORKERS", "1")
     client = service.client
     contents = b"a,b\n" + b"abc,def\n" * 100_000
     url = submit(client, contents)
@@ -104,7 +104,7 @@ def test_cancel_during_conversion_accepts_another_upload(service):
     assert client.get(queued).json()["state"] == "PENDING"
     cancelled = client.post(url + "/cancel").raise_for_status().json()
     assert cancelled["step"]["progress_percent"] == status["step"]["progress_percent"]
-    worker.send_signal(signal.SIGCONT)
+    service.continue_stopped(worker)
     assert result(service, queued) == [{"sku": "SKU-B", "code": "0042"}]
     assert 0 < int((service.data / "bytes-at-stop").read_text()) < len(contents)
     assert not list(service.data.glob(f"{job_id}.*.attempt-*"))
@@ -140,7 +140,7 @@ def test_cancel_at_measured_progress_in_each_stream(service, operation):
     assert all(s["state"] == "SKIPPED" for s in stopped["steps"])
     assert all(s["started_at"] is s["finished_at"] is None for s in stopped["steps"][1:])
     second = submit(service.client)
-    worker.send_signal(signal.SIGCONT)
+    service.continue_stopped(worker)
     assert result(service, second) == [{"sku": "SKU-A", "code": "0017"}]
     assert 65536 < int((service.data / "bytes-at-stop").read_text()) < total
     job_id = stopped["id"]

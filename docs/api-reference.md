@@ -74,7 +74,7 @@ Supply each step once, in this order. Choose the steps your file needs. ZIP inpu
 
 **ZIP.** Upload an ordinary, single-disk `.zip` archive with media type `application/zip`. It may contain directories and one regular CSV or JSON member, stored or deflated. The central directory is limited to 64 KiB. Encrypted, ZIP64, special-file and unsafe-path entries fail extraction. The worker counts expanded bytes as it writes the member to its own destination. It checks the extracted suffix and CSV header or JSON opening. Add validation for a full record check.
 
-Upload and record processing stream to disk. Peak memory also depends on the widest CSV record or JSON token and the encoded output record. One file worker processes one job at a time on one host, while the API continues accepting uploads. [Measured memory and trade-offs](../DECISIONS.md#1-large-file-handling)
+Upload and record processing stream to disk. Peak memory also depends on the widest CSV record or JSON token and the encoded output record. The file supervisor admits one job per available slot on a single host. Each active job uses at most one file child, and the API continues accepting uploads while the pool is full. [Measured memory and trade-offs](../DECISIONS.md#1-large-file-handling)
 
 ## Webhook delivery
 
@@ -96,6 +96,7 @@ Set these in the Compose environment before starting the service. Run `docker co
 | --- | --- | --- |
 | `PIPELINE_API_KEYS` | Required | JSON object mapping stable owner IDs to distinct private bearer keys. Add an entry to provision a new client and share that key privately with its owner. Preserve the ID when rotating a key to retain access to existing jobs. |
 | `PIPELINE_PORT` | `8000` | Host port bound on loopback. Use this port in the example URLs if changed. |
+| `PIPELINE_FILE_WORKERS` | `2` | Positive number of concurrently executing file jobs per volume. Set to 1 for serial execution. |
 | `PIPELINE_MAX_STEP_ATTEMPTS` | `2` | File worker interruption budget per step and per resume round, including the first attempt. |
 | `PIPELINE_MAX_EXPANDED_BYTES` | `100000000` | Maximum bytes extracted from a ZIP member. |
 | `PIPELINE_WEBHOOK_ENDPOINTS` | Empty list | JSON array of complete HTTP or HTTPS URLs approved by the operator. Use canonical spelling and exact path and query. Credentials and fragments are invalid. |
@@ -110,6 +111,6 @@ Size, attempt and lifetime settings accept positive integers.
 
 Step outputs remain downloadable while the job is active. Completion or cancellation starts a one-hour window. Failure starts a 24-hour window and a resumable failure also retains its checkpoint. These defaults are configurable. Upgrades preserve deadlines already recorded. Final downloads have a separate 24-hour default. Pending delivery holds the final result until delivery finishes, then provides a full saved retention window. When a download expires, the status URL still serves job history, the corresponding download link is null, and a new request to that link returns `410`. Physical files remain while any active reference needs them. A range or full download admitted before expiry can finish.
 
-The API, worker and dispatcher share the named volume. Keep that volume on upgrades. Before upgrading an existing installation, finish active uploads and run `docker compose stop` to stop the old API, worker and dispatcher. Start the new services together with `docker compose up --build -d` using the same volume. Earlier workers assume every pending job starts at step zero. Stopping them first ensures only a worker that understands checkpoints can claim a resumed job.
+The API, worker and dispatcher share the named volume. Keep that volume on upgrades. Before upgrading an existing installation, finish active uploads and run `docker compose stop` to stop the old API, worker and dispatcher. Start the new services together with `docker compose up --build -d` using the same volume. The pool uses existing job and step rows. The new supervisor recovers interrupted file attempts as slots become available, including when the new pool is smaller. Stop older workers first because they assume any running file attempt can be retried.
 
 Ownerless historical jobs stay inaccessible. A legacy completed result whose publication time is unknown receives 24 hours from the first retention migration. Missing historical intermediate finish times receive no new download window. Previously published single-attempt webhook events retain their budget. An interrupted legacy send exhausts it with the receiver's outcome unknown. Restarts preserve recorded deadlines and delivery outcomes. [Storage and recovery](../context/architecture.md)

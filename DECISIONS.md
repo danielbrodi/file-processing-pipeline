@@ -8,13 +8,13 @@
 
 **Archives:** Gzip and ZIP member data use 64 KiB copy chunks. The worker checks the ZIP catalog size before opening it because Python's ZIP reader builds its member list during construction. The catalog limit is 64 KiB. The configurable extraction limit counts bytes written and defaults to 100,000,000. [Archive implementation](pipeline/archives.py)
 
-**Memory usage:** The fresh-checkout Linux Compose suite read peak RSS from each process's `VmHWM` after the result download. The record fixtures use roughly 1 KB per record. Incoming multipart chunks, the JSON parser's 64 KiB reads, the largest token or CSV header, and the encoded output record all contribute to memory usage. Wider records can raise these peaks.
+**Memory usage:** The Linux Compose suite read the API's peak RSS (`VmHWM`) before upload and again after download. It also read the supervisor's peak RSS and the actual file child's lifetime peak (`wait4` on exit). Each fixture ran one file job. These measurements include each process's runtime. Shared pages and different peak times prevent adding the columns to obtain a whole-pool peak. The record fixtures use roughly 1 KB per record. Wider records can raise memory use.
 
-| Release fixture | API peak RSS | File worker peak RSS |
-| --- | ---: | ---: |
-| 100,000,000-byte CSV converted to JSON | 56.3 MiB | 22.7 MiB |
-| 99,900,001-byte JSON array with 100,000 records converted to CSV | 56.4 MiB | 22.5 MiB |
-| 176,366-byte ZIP expanded to 64,000,006 CSV bytes | 55.8 MiB | 22.7 MiB |
+| Release fixture | API pre-upload peak | API lifetime peak at download | Supervisor peak | File child peak |
+| --- | ---: | ---: | ---: | ---: |
+| 100,000,000-byte CSV converted to JSON | 55.7 MiB | 56.2 MiB | 23.1 MiB | 20.1 MiB |
+| 99,900,001-byte JSON array with 100,000 records converted to CSV | 55.5 MiB | 55.8 MiB | 23.1 MiB | 20.1 MiB |
+| 176,366-byte ZIP expanded to 64,000,006 CSV bytes | 55.2 MiB | 55.3 MiB | 23.0 MiB | 20.5 MiB |
 
 With chunked multipart uploads and no `Content-Length`, the exact-limit CSV returned `202`. A 100,000,001-byte file returned `413` and left the job queue empty. [CSV limit and memory tests](tests/test_jobs.py) · [JSON measurement](tests/test_transforms.py) · [ZIP measurement](tests/test_archives.py)
 
@@ -24,7 +24,7 @@ With chunked multipart uploads and no `Content-Length`, the exact-limit CSV retu
 
 **Approach chosen:** Check CSV headers at upload and use the same rules when forming a header from JSON keys. Invalid data fails the step processing it. Store its error, fail the job, and skip later pending steps in one transaction. Owners can requeue a file step after a recorded disk-full error or exhaustion of its interruption retries. Each round has the configured attempt limit (default 2). Lifetime attempts keep output filenames unique across rounds.
 
-**Why:** Validation leaves the input bytes intact. Steps that write files use a distinct path for each attempt. The single file worker's process lock releases on exit, so a replacement can take over without guessing whether a slow worker is still alive. Other file jobs wait their turn.
+**Why:** Validation leaves the input bytes intact. Steps that write files use a distinct path for each attempt. One supervisor holds the volume lock and tracks each live attempt. Only the child executing a failed attempt needs replacement. Children inherit the lock and receive a Linux parent-death signal, so a standby can recover committed claims once all previous writers have exited.
 
 **Partial progress:** A step's first claim saves the path and format of the upload or the previous step's committed output. A retry reopens that saved input. If the worker dies after syncing the final file but before publication commits, the owner still gets `409`. The replacement can publish a fresh attempt without repeating earlier steps. [Crash tests](tests/test_jobs.py)
 
@@ -44,7 +44,7 @@ With chunked multipart uploads and no `Content-Length`, the exact-limit CSV retu
 
 **Delivery hold:** Protect the published result from expiry and deletion while notification is pending, sending or waiting to retry. At success, permanent failure or exhaustion, give the owner a full window from delivery finish using the configured lifetime recorded at publication. Keep the original deadline if later. The same transaction reschedules cleanup.
 
-**Collection:** Terminal transitions schedule files for cleanup. The worker takes up to 32 indexed candidates per batch between jobs. It records a deletion intent, unlinks and syncs the parent directory, then acknowledges deletion in SQLite. Replaying an intent succeeds when the path is already gone.
+**Collection:** Terminal transitions schedule files for cleanup. The supervisor takes up to 32 indexed candidates per batch. It excludes files referenced by live child jobs before applying the limit, so cancellation protects a paused writer and unrelated due files can still be reclaimed. It records a deletion intent, unlinks and syncs the parent directory, then acknowledges deletion in SQLite. Replaying an intent succeeds when the path is already gone.
 
 ---
 

@@ -200,7 +200,7 @@ def test_cleanup_batch_yields_to_queued_job(service, monkeypatch):
     remaining = list(service.data.glob("abandoned-*.csv"))
     assert len(remaining) == 80 - 32
     assert service.client.get(url).json()["state"] == "PROCESSING"
-    worker.send_signal(signal.SIGCONT)
+    service.continue_stopped(worker)
     assert service.wait_state(url, "COMPLETED")["result_url"]
     until(lambda: not list(service.data.glob("abandoned-*.csv")))
 

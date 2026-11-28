@@ -61,9 +61,27 @@ class Service:
     def wait_stopped(self, process):
         def stopped():
             assert process.poll() is None
-            return "State:\tT" in Path(f"/proc/{process.pid}/status").read_text()
+            kids = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
+            for pid in [process.pid, *map(int, kids)]:
+                try:
+                    if "State:\tT" in Path(f"/proc/{pid}/status").read_text():
+                        return pid
+                except FileNotFoundError:
+                    continue
 
-        until(stopped)
+        return until(stopped)
+
+    def continue_stopped(self, process):
+        os.kill(self.wait_stopped(process), signal.SIGCONT)
+
+    def file_peak_mib(self, job_id):
+        def measurement():
+            events = (self.data / "events.jsonl").read_text().splitlines()
+            for line in reversed(events):
+                event = json.loads(line)
+                if event["job_id"] == job_id and "child_peak_kib" in event:
+                    return event["child_peak_kib"] / 1024
+        return until(measurement)
 
     def wait_state(self, url, state):
         def reached_state():

@@ -1,7 +1,6 @@
 import errno
 import fcntl
 import json
-import signal
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -50,7 +49,8 @@ def assert_unpublished(service, url, state, attempt):
     assert service.client.get(f"{url}/result").status_code == 409
 
 
-def test_two_clients(service):
+def test_two_clients(service, monkeypatch):
+    monkeypatch.setenv("PIPELINE_FILE_WORKERS", "1")
     first = submit(service.client)
     worker = service.worker("after-claim")
     service.wait_stopped(worker)
@@ -62,7 +62,7 @@ def test_two_clients(service):
         assert second_client.get(second).json()["state"] == "PENDING"
     assert_unpublished(service, first, "PROCESSING", 1)
     assert_unpublished(service, second, "PENDING", 0)
-    worker.send_signal(signal.SIGCONT)
+    service.continue_stopped(worker)
     assert result(service, first) == [{"sku": "SKU-A", "code": "0017"}]
     assert result(service, second) == [{"sku": "SKU-B", "code": "0042"}]
 
@@ -73,7 +73,7 @@ def test_api_death_after_acceptance(service):
     service.api.wait(timeout=10)
     worker = service.worker("after-write")
     service.wait_stopped(worker)  # Conversion ran while the API was dead.
-    worker.send_signal(signal.SIGCONT)
+    service.continue_stopped(worker)
     service.start_api()
     assert result(service, url) == [{"item": "tea, green", "note": "first\nsecond"}]
 
@@ -284,7 +284,7 @@ def test_chain_recovers_at_conversion_boundary(service, point):
     replacement = service.worker("after-claim")
     service.wait_stopped(replacement)
     assert_running_conversion(2)
-    replacement.send_signal(signal.SIGCONT)
+    service.continue_stopped(replacement)
 
     done = service.wait_state(url, "COMPLETED")
     assert done["current_step_index"] is None
@@ -319,7 +319,7 @@ def test_retry_uses_input_saved_by_first_claim(tmp_path, monkeypatch):
     # Distinguish a fresh predecessor lookup from recovery of the saved claim.
     with store.database() as db:
         db.execute("UPDATE steps SET output_file = 'different.json', output_format = 'json' WHERE job_id = 'job' AND position = 0")
-    retried = store.claim()
+    retried = store.recover("job", 1, 1, 2)
     assert (retried.input_file, retried.attempt) == ("validated.csv", 2)
     saved = stored_steps(tmp_path, "job")[1]
     assert saved["input_file"] == "validated.csv"
@@ -362,7 +362,7 @@ def test_validate_then_convert_reports_ordered_status(service):
                               (job_id,)).fetchone()
         assert metadata == ("csv", len(csv))
 
-    worker.send_signal(signal.SIGCONT)
+    service.continue_stopped(worker)
     done = service.wait_state(url, "COMPLETED")
     assert done["current_step_index"] is None
     assert done["steps"] == [step_status(VALIDATE, "COMPLETED", 1), step_status(CONVERT, "COMPLETED", 1)]
@@ -611,6 +611,7 @@ def peak_mib(pid):
 
 
 def test_exact_limit_and_memory(service):
+    idle_peak = peak_mib(service.api.pid)
     accepted = large_upload(service.client, 100_000_000)
     assert accepted.status_code == 202, accepted.text
     worker = service.worker()
@@ -619,7 +620,8 @@ def test_exact_limit_and_memory(service):
         download.raise_for_status()
         assert sum(map(len, download.iter_bytes())) > 100_000_000
     print(f"100 MB peak RSS: API {peak_mib(service.api.pid):.1f} MiB, "
-          f"worker {peak_mib(worker.pid):.1f} MiB")
+          f"supervisor {peak_mib(worker.pid):.1f} MiB, "
+          f"file child {service.file_peak_mib(status['id']):.1f} MiB (API pre-upload peak {idle_peak:.1f} MiB)")
 
 
 def test_over_limit_without_content_length(service):

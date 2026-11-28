@@ -8,10 +8,9 @@ Read the [architecture note](context/architecture.md) for the API, worker, and p
 
 From the checkout root with Docker Compose and Linux containers:
 
-- [Configure the API key](README.md#run), then start the API, worker and dispatcher with `docker compose up --build -d`.
+- [Configure the API key](README.md#try-it-with-a-csv), then start the API, worker and dispatcher with `docker compose up --build -d`.
 - Run the isolated integration suite with `docker compose run --rm --build tests`.
-- Follow the [README example](README.md#submit-a-csv) to upload, poll, and download.
-- For the [five-step contacts demo](README.md#five-step-contacts-demo), set the documented callback endpoint and run `docker compose --profile demo up --build -d`. Read the event with `docker compose logs --no-log-prefix receiver`.
+- For the [five-step contacts demo](docs/contacts-demo.md), set the documented callback endpoint and run `docker compose --profile demo up --build -d`. Read the event with `docker compose logs --no-log-prefix receiver`.
 
 ## Work with the developer
 

@@ -1,6 +1,6 @@
 # Delivery plan
 
-The slices below preserve the implementation order and acceptance criteria for milestones 2 and 3. Both milestones are implemented. The README provides the runnable release workflow and the decisions record gives the measured resource usage. [Project brief](project-brief.md#delivery-milestones) · [Five-step demo](../README.md#five-step-contacts-demo) · [Measurements](../DECISIONS.md#1-large-file-handling)
+The slices below preserve the implementation order and acceptance criteria for milestones 2 and 3. Both milestones are implemented. This document describes those milestones at delivery. Later releases added standalone validation, intermediate downloads and failed-job resumption. The [API reference](../docs/api-reference.md) describes the current behavior. [Project brief](project-brief.md#delivery-milestones) · [Five-step demo](../docs/contacts-demo.md) · [Measurements](../DECISIONS.md#1-large-file-handling)
 
 ## Starting point
 
@@ -117,4 +117,4 @@ Selected owner status fields after a `convert → notify` job publishes its JSON
 
 Depends on 2.5, 2.6, and 3.2. From a fresh checkout, run the Compose services, full integration suite, and README example. Document the supported formats, operations, configuration, and owner-scoped download workflow.
 
-**Accept when** both milestone acceptance pipelines pass through the public API, along with the single-step compatibility, cancellation race, restart recovery, cleanup, ownership, and callback failure cases. Record peak memory on representative 100 MB inputs, including parser and output buffers, and verify upload limits without a declared size. Update the [design decisions](../DECISIONS.md) with observed trade-offs and the implementation retrospective. Intermediate downloads remain optional.
+**Accept when** both milestone acceptance pipelines pass through the public API, along with the single-step compatibility, cancellation race, restart recovery, cleanup, ownership, and callback failure cases. Record peak memory on representative 100 MB inputs, including parser and output buffers, and verify upload limits without a declared size. Update the [design decisions](../DECISIONS.md) with observed trade-offs and the implementation retrospective. Intermediate downloads were optional in this milestone. The current release serves committed file-step outputs to their owner.

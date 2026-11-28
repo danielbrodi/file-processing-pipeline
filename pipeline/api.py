@@ -18,6 +18,7 @@ from pipeline.auth import Owner, configured_keys
 from pipeline.config import webhook_endpoints
 from pipeline.conversion import MAX_FILE_BYTES, check_csv, check_json, sync_directory
 from pipeline.events import log_event
+from pipeline.resume import router as resume_router
 from pipeline.status import job_status
 from pipeline.steps import checked_steps
 
@@ -37,6 +38,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="File processing pipeline", lifespan=lifespan)
+app.include_router(resume_router)
 
 
 async def receive_upload(request, output):

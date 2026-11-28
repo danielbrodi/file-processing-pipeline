@@ -11,6 +11,7 @@ from pipeline.config import positive_setting
 MEDIA_TYPES = {"csv": "text/csv", "json": "application/json", "zip": "application/zip",
                "csv.gz": "application/gzip", "json.gz": "application/gzip"}
 DAY = 24 * 60 * 60
+RESUMABLE_FAILURES = ("ENOSPC", "INTERRUPTED")
 
 
 def now():
@@ -29,14 +30,18 @@ def intermediate_lifetime():
     return positive_setting("PIPELINE_INTERMEDIATE_RETENTION_SECONDS", 3600)
 
 
-def intermediate_deadline(finished_at):
+def failure_lifetime():
+    return positive_setting("PIPELINE_FAILED_JOB_RETENTION_SECONDS", DAY)
+
+
+def intermediate_deadline(finished_at, *, failed=False):
     # Older terminal jobs can lack a finish time. They get no fresh window.
     if finished_at is None:
         return 0
     finished = datetime.fromisoformat(finished_at)
     if finished.tzinfo is None:
         finished = finished.replace(tzinfo=UTC)
-    return finished.timestamp() + intermediate_lifetime()
+    return finished.timestamp() + (failure_lifetime() if failed else intermediate_lifetime())
 
 
 def published(step):
@@ -54,6 +59,7 @@ def step_available(job, step, at):
 def schema(db):
     columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
     intermediate_lifetime()  # Reject invalid configuration before accepting work.
+    failure_lifetime()
     if "intermediate_expires" not in columns:
         db.execute("ALTER TABLE jobs ADD COLUMN intermediate_expires REAL")
     db.execute("""CREATE INDEX IF NOT EXISTS missing_step_deadlines ON jobs(id)
@@ -99,9 +105,11 @@ def schedule(db, file_id, at):
                         THEN j.intermediate_expires END) AS step_deadline
         FROM job_files u JOIN jobs j ON j.id = u.job_id JOIN files f ON f.id = u.file_id
         LEFT JOIN deliveries d ON d.job_id = j.id
-        LEFT JOIN steps s ON s.job_id = j.id AND s.output_file = f.path AND s.state = 'COMPLETED'
+        LEFT JOIN steps s ON s.job_id = j.id AND (
+            (s.output_file = f.path AND s.state = 'COMPLETED') OR
+            (s.input_file = f.path AND s.state = 'FAILED' AND s.failure_code IN (?,?)))
         WHERE u.file_id = ?
-    """, (file_id,)).fetchone()
+    """, (*RESUMABLE_FAILURES, file_id)).fetchone()
     due = max((value for value in (uses["final_deadline"], uses["step_deadline"]) if value is not None), default=at)
     if uses["active"]:
         due = None

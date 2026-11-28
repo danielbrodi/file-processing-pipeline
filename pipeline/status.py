@@ -32,8 +32,13 @@ def job_status(job):
         for row in job["steps"]
     ]
     created = datetime.fromisoformat(job["created_at"])
+    resume_until = None
+    if job["state"] == "FAILED" and any(s["failure_code"] in retention.RESUMABLE_FAILURES for s in job["steps"]):
+        resume_until = job["intermediate_expires"]
     response = {
         "id": job["id"], "state": job["state"],
+        "can_resume": resume_until is not None and at < resume_until,
+        "resume_expires_at": datetime.fromtimestamp(resume_until, UTC).isoformat() if resume_until is not None else None,
         "created_at": created.replace(tzinfo=UTC).isoformat(),
         **timing(job, job["state"] == "PROCESSING", now),
         "error": next((s["error"] for s in steps if s["state"] == "FAILED" and s["step"] != "notify"), None),

@@ -155,6 +155,7 @@ def test_hold_and_terminal_window(receiver, timed, monkeypatch, response_code, t
     done = wait_delivery(service, url, terminal)
     error = None if response_code == 204 else "HTTP 403"
     assert done["steps"][-1]["error"] == done["delivery"]["error"] == error
+    assert not done["can_resume"] and service.client.post(url + "/resume").status_code == 409
     assert done["state"] == "COMPLETED" and done["error"] is None
     assert done["finished_at"] == pending["finished_at"] and done["current_step_index"] is None
     assert done["result_expires_at"] == datetime.fromtimestamp(BASE + 100, UTC).isoformat()

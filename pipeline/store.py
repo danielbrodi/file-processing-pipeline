@@ -78,6 +78,9 @@ def initialize():
         if "progress_percent" not in columns:
             db.execute("ALTER TABLE steps ADD COLUMN progress_percent INTEGER")
             db.execute("UPDATE steps SET progress_percent = 100 WHERE state = 'COMPLETED'")
+        if "failure_code" not in columns:
+            db.execute("ALTER TABLE steps ADD COLUMN failure_code TEXT")
+            db.execute("ALTER TABLE steps ADD COLUMN attempt_base INTEGER NOT NULL DEFAULT 0")
         if needs_job_times:
             db.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT")
             db.execute("ALTER TABLE jobs ADD COLUMN finished_at TEXT")
@@ -242,14 +245,15 @@ def check_attempt(step, percent=None):
 
 
 def finish_unsuccessful_job(db, job_id, state, finished):
+    deadline = retention.intermediate_deadline(finished, failed=state == "FAILED")
     db.execute("UPDATE jobs SET state = ?, finished_at = ?, intermediate_expires = ? WHERE id = ?",
-               (state, finished, retention.intermediate_deadline(finished), job_id))
+               (state, finished, deadline, job_id))
 
 
-def fail(db, job_id, position, attempt, error):
+def fail(db, job_id, position, attempt, error, failure_code=None):
     finished = datetime.fromtimestamp(retention.now(), UTC).isoformat()
-    changed = db.execute(f"UPDATE steps SET state = 'FAILED', error = ?, finished_at = ? WHERE {ACTIVE_STEP}",
-                         (error, finished, job_id, position, attempt)).rowcount
+    changed = db.execute(f"""UPDATE steps SET state = 'FAILED', error = ?, failure_code = ?, finished_at = ?
+                             WHERE {ACTIVE_STEP}""", (error, failure_code, finished, job_id, position, attempt)).rowcount
     if not changed:
         raise InactiveAttempt
     db.execute("""
@@ -262,7 +266,7 @@ def fail(db, job_id, position, attempt, error):
 
 def start_step(db, job_id, position, started_at):
     step = db.execute("SELECT * FROM steps WHERE job_id = ? AND position = ?", (job_id, position)).fetchone()
-    if step["state"] == "RUNNING":
+    if step["input_file"] is not None:
         source = step["input_file"], step["input_format"]
     elif position == 0:
         source = db.execute("SELECT input_file, input_format FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -288,29 +292,33 @@ def claim(max_attempts=2):
         db.execute("BEGIN IMMEDIATE")
         # Only a predecessor could have left a running step at this point.
         active = db.execute("""
-            SELECT j.id, s.position, s.definition, s.attempts
+            SELECT j.id, s.position, s.definition, s.attempts, s.attempt_base
             FROM jobs j JOIN steps s ON s.job_id = j.id
             WHERE j.state = 'PROCESSING' AND s.state = 'RUNNING'
         """).fetchone()
         if active is not None:
-            if active["attempts"] < max_attempts:
+            round_count = active["attempts"] - active["attempt_base"]
+            if round_count < max_attempts:
                 return start_step(db, active["id"], active["position"], datetime.now(UTC).isoformat())
             name = simplejson.loads(active["definition"], use_decimal=True)["step"]
             operation = {"validate": "Validation", "transform": "Transform", "convert": "Conversion",
                          "compress": "Compression", "decompress": "Extraction"}[name]
             count = active["attempts"]
-            unit = "attempt" if count == 1 else "attempts"
-            reason = "on both attempts" if count == 2 else f"after {count} {unit}"
-            fail(db, active["id"], active["position"], count, f"{operation} interrupted {reason}")
+            unit = "attempt" if round_count == 1 else "attempts"
+            reason = "on both attempts" if round_count == 2 else f"after {round_count} {unit}"
+            fail(db, active["id"], active["position"], count, f"{operation} interrupted {reason}", "INTERRUPTED")
 
         job = db.execute("""
-            SELECT id FROM jobs WHERE state = 'PENDING' ORDER BY created_at, rowid LIMIT 1
+            SELECT id, started_at FROM jobs WHERE state = 'PENDING' ORDER BY created_at, rowid LIMIT 1
         """).fetchone()
         claimed = None
         if job is not None:
             started = datetime.now(UTC).isoformat()
-            db.execute("UPDATE jobs SET state = 'PROCESSING', started_at = ? WHERE id = ?", (started, job["id"]))
-            claimed = start_step(db, job["id"], 0, started)
+            pending = db.execute("""SELECT position, attempt_base FROM steps WHERE job_id = ? AND state = 'PENDING'
+                                    ORDER BY position LIMIT 1""", (job["id"],)).fetchone()
+            job_start = job["started_at"] if pending["attempt_base"] else started
+            db.execute("UPDATE jobs SET state = 'PROCESSING', started_at = ? WHERE id = ?", (job_start, job["id"]))
+            claimed = start_step(db, job["id"], pending["position"], started)
 
     if active is not None:
         log_event("step_failed", active["id"], position=active["position"], step=name, attempt=count, cause="interruption")

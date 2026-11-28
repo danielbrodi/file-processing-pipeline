@@ -45,9 +45,12 @@ def test_downstream_stop_retains_committed_output(timed, api_keys, monkeypatch, 
     assert client.get(step_url).raise_for_status().content == received
     worker.kill()
     worker.wait(timeout=10)
-    clock(timed, 7209)
+    expiry = 7200 + (86400 if terminal == "FAILED" else 10)
+    assert done["can_resume"] is False and done["resume_expires_at"] is None
+    assert client.post(url + "/resume").status_code == 409
+    clock(timed, expiry - 1)
     assert client.get(step_url).content == received
-    clock(timed, 7210)
+    clock(timed, expiry)
     assert (timed.data / first["output_file"]).is_file()
     assert client.get(step_url).status_code == 410
     assert client.get(url).json()["steps"][0]["result_url"] is None

@@ -137,10 +137,10 @@ def test_disk_full_during_conversion(service, monkeypatch):
         output.write_bytes(b'[{"sku":')
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    def fail_after_cleanup(db, job_id, position, attempt, error):
+    def fail_after_cleanup(db, job_id, position, attempt, error, failure_code):
         if partial.exists():
             raise sqlite3.OperationalError("Failure update attempted while partial output still exists")
-        fail(db, job_id, position, attempt, error)
+        fail(db, job_id, position, attempt, error, failure_code)
 
     monkeypatch.setattr(worker, "write_records", fail_during_write)
     monkeypatch.setattr(worker.store, "fail", fail_after_cleanup)
@@ -351,6 +351,7 @@ def test_validate_then_convert_reports_ordered_status(service):
     service.wait_stopped(worker)
     assert service.client.get(url).raise_for_status().json() == {
         "id": job_id, "state": "PROCESSING", "current_step_index": 1, "result_url": None,
+        "can_resume": False, "resume_expires_at": None,
         "result_expires_at": None,
         "created_at": ANY, "started_at": ANY, "finished_at": None, "duration_ms": ANY, "error": None,
         "steps": [step_status(VALIDATE, "COMPLETED", 1), step_status(CONVERT, "RUNNING", 1)],

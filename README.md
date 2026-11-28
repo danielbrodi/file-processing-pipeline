@@ -236,7 +236,17 @@ while true; do
 done
 ```
 
-Each step URL lasts throughout active processing and for one hour after the job finishes, fails or is cancelled. Set `PIPELINE_INTERMEDIATE_RETENTION_SECONDS` to a positive integer to change that window for future terminal transitions. The final result URL follows its own deadline. Webhook retries extend only the final result. A step without published output (including `notify`) returns `409`. An expired or historically reclaimed output returns `410`. An unexpectedly missing in-window published file is a storage error (`500`).
+Each step URL lasts throughout active processing. After completion or cancellation the default window is one hour (`PIPELINE_INTERMEDIATE_RETENTION_SECONDS`). After failure the default is 24 hours (`PIPELINE_FAILED_JOB_RETENTION_SECONDS`). Both settings take positive integer seconds and apply to future terminal transitions. The final result URL follows its own deadline. Webhook retries extend only the final result. A step without published output (including `notify`) returns `409`. An expired or historically reclaimed output returns `410`. An unexpectedly missing in-window published file is a storage error (`500`).
+
+### Resume a failed file step
+
+If the worker ran out of disk space or exhausted its automatic attempts after interruptions, the owner's status shows `can_resume: true` and a UTC `resume_expires_at`. Once space or worker availability is restored, send the resume request with the owner's key.
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $API_KEY" "http://127.0.0.1:8000/jobs/$job_id/resume"
+```
+
+A `202` returns the original `id` and `status_url`. The failed step reopens its saved input with a fresh automatic attempt budget. Completed steps keep their history. A second request while queued or running returns `409`, as do data failures and legacy failures without a recorded cause. At the deadline the endpoint returns `410` and status retains the expiry time. An unexpectedly missing checkpoint inside the window returns `500` and leaves the job failed.
 
 ### Download the final result
 

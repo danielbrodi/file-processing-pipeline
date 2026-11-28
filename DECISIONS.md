@@ -1,11 +1,14 @@
-# Design decisions
+# Design Decisions
 
 ## 1. Large File Handling
 
-- **Approach chosen** — Count incoming CSV, JSON or ZIP bytes while writing multipart chunks directly to a temporary file. The file limit is 100,000,000 bytes and the pipeline field limit is 64 KiB. The worker reads CSV logical records or JSON parser events. It builds one flat JSON object at a time and rejects nested data at its opening token. Exact decimal parsing and encoding preserve numeric values through filtering, intermediate JSON, persisted parameters, and status.
-- **Why** — Receiving a fully parsed upload would allow temporary spooling before the handler could enforce the file limit. Incremental parsing enforces it during receipt and avoids a second full-size disk copy.
-- **Archives** — Gzip and ZIP member data use 64 KiB copy chunks. The worker checks the ZIP catalog size before opening it because Python's ZIP reader builds its member list during construction. The catalog limit is 64 KiB. The configurable extraction limit counts bytes written and defaults to 100,000,000. [Archive implementation](pipeline/archives.py)
-- **Memory measurements** — The fresh-checkout Linux Compose suite read peak RSS from each process's `VmHWM` after the result download. The record fixtures use roughly 1 KB per record. Incoming multipart chunks, the JSON parser's 64 KiB reads, the largest token or CSV header, and the encoded output record all contribute to memory usage. Wider records can raise these peaks.
+**Approach chosen:** Count incoming CSV, JSON or ZIP bytes while writing multipart chunks directly to a temporary file. The file limit is 100,000,000 bytes and the pipeline field limit is 64 KiB. The worker reads CSV logical records or JSON parser events. It builds one flat JSON object at a time and rejects nested data at its opening token. Exact decimal parsing and encoding preserve numeric values through filtering, intermediate JSON, persisted parameters, and status.
+
+**Why:** Receiving a fully parsed upload would allow temporary spooling before the handler could enforce the file limit. Incremental parsing enforces it during receipt and avoids a second full-size disk copy.
+
+**Archives:** Gzip and ZIP member data use 64 KiB copy chunks. The worker checks the ZIP catalog size before opening it because Python's ZIP reader builds its member list during construction. The catalog limit is 64 KiB. The configurable extraction limit counts bytes written and defaults to 100,000,000. [Archive implementation](pipeline/archives.py)
+
+**Memory usage:** The fresh-checkout Linux Compose suite read peak RSS from each process's `VmHWM` after the result download. The record fixtures use roughly 1 KB per record. Incoming multipart chunks, the JSON parser's 64 KiB reads, the largest token or CSV header, and the encoded output record all contribute to memory usage. Wider records can raise these peaks.
 
 | Release fixture | API peak RSS | File worker peak RSS |
 | --- | ---: | ---: |
@@ -15,28 +18,45 @@
 
 With chunked multipart uploads and no `Content-Length`, the exact-limit CSV returned `202`. A 100,000,001-byte file returned `413` and left the job queue empty. [CSV limit and memory tests](tests/test_jobs.py) · [JSON measurement](tests/test_transforms.py) · [ZIP measurement](tests/test_archives.py)
 
+---
+
 ## 2. Step Failure Strategy
 
-- **Approach chosen** — Check CSV headers at upload and use the same rules when forming a header from JSON keys. Invalid data fails the step processing it. Store its error, fail the job, and skip later pending steps in one transaction. Owners can requeue a file step after a recorded disk-full error or exhaustion of its interruption retries. Each round has the configured attempt limit (default 2). Lifetime attempts keep output filenames unique across rounds.
-- **Why** — Validation leaves the input bytes intact. Steps that write files use a distinct path for each attempt. The single file worker's process lock releases on exit, so a replacement can take over without guessing whether a slow worker is still alive. Other file jobs wait their turn.
-- **Partial progress** — A step's first claim saves the path and format of the upload or the previous step's committed output. A retry reopens that saved input. If the worker dies after syncing the final file but before publication commits, the owner still gets `409`. The replacement can publish a fresh attempt without repeating earlier steps. [Crash tests](tests/test_jobs.py)
-- **Webhook failure** — Publication saves the event ID and attempt budget. The dispatcher commits each claim before sending. Connection failures, timeouts, lost acknowledgments, interrupted claims, HTTP 429 and HTTP 5xx use bounded exponential backoff. The receiver can deduplicate by event ID. The persisted due time lets other callbacks proceed and survives restart. Terminal delivery errors preserve the completed job and its file-step history. [Retry tests](tests/test_delivery_retries.py)
+**Approach chosen:** Check CSV headers at upload and use the same rules when forming a header from JSON keys. Invalid data fails the step processing it. Store its error, fail the job, and skip later pending steps in one transaction. Owners can requeue a file step after a recorded disk-full error or exhaustion of its interruption retries. Each round has the configured attempt limit (default 2). Lifetime attempts keep output filenames unique across rounds.
+
+**Why:** Validation leaves the input bytes intact. Steps that write files use a distinct path for each attempt. The single file worker's process lock releases on exit, so a replacement can take over without guessing whether a slow worker is still alive. Other file jobs wait their turn.
+
+**Partial progress:** A step's first claim saves the path and format of the upload or the previous step's committed output. A retry reopens that saved input. If the worker dies after syncing the final file but before publication commits, the owner still gets `409`. The replacement can publish a fresh attempt without repeating earlier steps. [Crash tests](tests/test_jobs.py)
+
+**Webhook failure:** Publication saves the event ID and attempt budget. The dispatcher commits each claim before sending. Connection failures, timeouts, lost acknowledgments, interrupted claims, HTTP 429 and HTTP 5xx use bounded exponential backoff. The receiver can deduplicate by event ID. The persisted due time lets other callbacks proceed and survives restart. Terminal delivery errors preserve the completed job and its file-step history. [Retry tests](tests/test_delivery_retries.py)
+
+---
 
 ## 3. File Cleanup Strategy
 
-- **Completed step downloads** — If a transform succeeds and conversion fails, the owner can inspect the exact file conversion received, even after the job fails. Downloads reuse files the worker already wrote. Keeping those bytes on disk longer costs storage, especially when many jobs finish close together. Failed jobs keep published steps and any eligible resume input for a configurable 24 hours to allow investigation and recovery. Completed and cancelled jobs keep the shorter one-hour default. Each step URL expires independently of the final URL and webhook retries. Cleanup keeps a shared file until every live reference releases it.
+**Approach chosen:** SQLite keeps one file record per relative path, including the upload name when applicable, type, size, creation time and expiry. A job can use the same file as an input, a validation output and a published result. Any active job or retained result protects its copy.
 
-- **File identity** — SQLite keeps one file record per relative path, including the upload name when applicable, type, size, creation time and expiry. A job can use the same file as an input, a validation output and a published result. Any active job or retained result protects its copy.
-- **Inputs and attempts** — Reserve upload names before writing or renaming, and reserve generated outputs when claiming each attempt. Keep active jobs' files through recovery. A handled write failure still releases partial output before recording failure, which can free space for the SQLite update.
-- **Collection** — Terminal transitions schedule files for cleanup. The worker takes up to 32 indexed candidates per batch between jobs. It records a deletion intent, unlinks and syncs the parent directory, then acknowledges deletion in SQLite. Replaying an intent succeeds when the path is already gone.
-- **Final result downloads** — Persist the retention deadline at publication. The default lifetime is 86,400 seconds. Each download opens the file and checks its URL's deadline before serving the body. Its open descriptor keeps the bytes readable during unlink. [Retention tests](tests/test_retention.py)
-- **Delivery hold** — Protect the published result from expiry and deletion while notification is pending, sending or waiting to retry. At success, permanent failure or exhaustion, give the owner a full window from delivery finish using the configured lifetime recorded at publication. Keep the original deadline if later. The same transaction reschedules cleanup.
+**Input files:** Reserve upload names before writing or renaming, and reserve generated outputs when claiming each attempt. Keep the upload while the job is active. After the job ends, cleanup can reclaim it once its last output or resume reference expires. A handled write failure still releases partial output before recording failure, which can free space for the SQLite update.
+
+**Intermediate files:** If a transform succeeds and conversion fails, the owner can inspect the exact file conversion received, even after the job fails. Downloads reuse files the worker already wrote. Keeping those bytes on disk longer costs storage, especially when many jobs finish close together. Failed jobs keep published steps and any eligible resume input for a configurable 24 hours to allow investigation and recovery. Completed and cancelled jobs keep the shorter one-hour default. Each step URL expires independently of the final URL and webhook retries. Cleanup keeps a shared file until every live reference releases it.
+
+**Output files:** Persist the retention deadline at publication. The default lifetime is 86,400 seconds. Each download opens the file and checks its URL's deadline before serving the body. Its open descriptor keeps the bytes readable during unlink. [Retention tests](tests/test_retention.py)
+
+**Delivery hold:** Protect the published result from expiry and deletion while notification is pending, sending or waiting to retry. At success, permanent failure or exhaustion, give the owner a full window from delivery finish using the configured lifetime recorded at publication. Keep the original deadline if later. The same transaction reschedules cleanup.
+
+**Collection:** Terminal transitions schedule files for cleanup. The worker takes up to 32 indexed candidates per batch between jobs. It records a deletion intent, unlinks and syncs the parent directory, then acknowledges deletion in SQLite. Replaying an intent succeeds when the path is already gone.
+
+---
 
 ## 4. Progress Tracking
 
-- **Approach chosen** — Read the job and ordered steps in one SQLite snapshot. Use the job's first start and each step's latest attempt start for durations. Mark completion at the transaction that publishes the step output. For cancellation, record the finish of an active attempt and retain its progress. Unstarted skipped steps have no duration.
-- **Granularity** — Measure bytes read for record processing and gzip, and expanded member bytes written for ZIP. Store a changed integer percentage at most once a second during the attempt. Reserve 100 for committed completion. A retry discards its predecessor's percentage.
-- **Trade-offs** — Streaming reads and record boundaries check an in-memory monotonic deadline. At most four times a second the worker checks the claim in SQLite. A due progress update also checks the claim in that write. Cancellation can take until the next checkpoint after a blocking filesystem or parser operation. Publication always checks the claim independently. [Progress monitor](pipeline/progress.py) · [Cancellation tests](tests/test_cancellation.py)
+**Approach chosen:** Read the job and ordered steps in one SQLite snapshot. Use the job's first start and each step's latest attempt start for durations. Mark completion at the transaction that publishes the step output. For cancellation, record the finish of an active attempt and retain its progress. Unstarted skipped steps have no duration.
+
+**Granularity:** Measure bytes read for record processing and gzip, and expanded member bytes written for ZIP. Store a changed integer percentage at most once a second during the attempt. Reserve 100 for committed completion. A retry discards its predecessor's percentage.
+
+**Trade-offs:** Streaming reads and record boundaries check an in-memory monotonic deadline. At most four times a second the worker checks the claim in SQLite. A due progress update also checks the claim in that write. Cancellation can take until the next checkpoint after a blocking filesystem or parser operation. Publication always checks the claim independently. [Progress monitor](pipeline/progress.py) · [Cancellation tests](tests/test_cancellation.py)
+
+---
 
 ## 5. One Thing I Would Do Differently With More Time
 

@@ -1,4 +1,5 @@
 import csv
+import errno
 import fcntl
 import time
 import zipfile
@@ -49,7 +50,8 @@ def process(step, expanded_limit, webhook_attempts):
             if output is not None:
                 output.unlink(missing_ok=True)
             with store.database() as db:
-                store.fail(db, step.job_id, step.position, step.attempt, str(exc))
+                code = "ENOSPC" if isinstance(exc, OSError) and exc.errno == errno.ENOSPC else None
+                store.fail(db, step.job_id, step.position, step.attempt, str(exc), code)
             log_event("step_failed", step.job_id, **fields)
             return None
 

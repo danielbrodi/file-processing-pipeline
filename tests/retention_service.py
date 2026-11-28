@@ -1,12 +1,14 @@
 """Process barriers and a volume-backed UTC clock for retention integration tests."""
 import asyncio
+import errno
 import os
 import signal
 import sys
+import time
 from contextlib import contextmanager
 from uuid import UUID
 
-from pipeline import api, cleanup, dispatcher, retention, store, worker
+from pipeline import api, cleanup, dispatcher, resume, retention, store, worker
 
 app = api.app
 root = store.DATA
@@ -69,6 +71,20 @@ async def pause_body(self, scope, receive, send):
 
 api.FileResponse.__call__ = pause_body
 
+readable_checkpoint = resume.readable_checkpoint
+
+
+def observed_checkpoint(path):
+    readable = readable_checkpoint(path)
+    if (root / "pause-resume").exists():
+        (root / "checkpoint-probed").touch()
+        while (root / "pause-resume").exists():
+            time.sleep(.01)
+    return readable
+
+
+resume.readable_checkpoint = observed_checkpoint
+
 
 if __name__ == "__main__":
     point = sys.argv[1] if len(sys.argv) > 1 else None
@@ -82,11 +98,14 @@ if __name__ == "__main__":
             stop()
 
     cleanup.unlink_file = observed_unlink
-    if point == "conversion-entry":
+    if point in ("conversion-entry", "conversion-enospc"):
         write_records = worker.write_records
 
         def pause_conversion(source, output, input_format, output_format, params, progress):
             if params is None:
+                if point == "conversion-enospc":
+                    output.write_bytes(b"partial")
+                    raise OSError(errno.ENOSPC, "injected file write failure")
                 stop()
             return write_records(source, output, input_format, output_format, params, progress)
 

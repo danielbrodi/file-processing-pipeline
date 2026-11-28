@@ -84,7 +84,21 @@ The first response contains `id` and `status_url`. Once the job reaches `COMPLET
 | Compress / decompress | Gzip an output file, or extract one CSV or JSON file from a ZIP archive. |
 | Notify | Send the job status and result location to a configured webhook. |
 
-[Run the five-step contacts demo](docs/contacts-demo.md) to inspect both the downloaded gzip and the callback for the same job.
+## Example Run
+
+```text
+POST /jobs  (contacts.csv + pipeline)  -->  202 + job ID
+
+File worker:  validate  -->  transform  -->  convert  -->  compress
+              CSV            name,email      JSON          gzip
+                                                            |
+                                            publish result and queue event
+                                                |                    |
+                                   owner downloads gzip      dispatcher runs notify
+                                   GET /jobs/{id}/result     POST to webhook
+```
+
+The input columns are `name,city,email,country`. The transform selects `name,email`, the first and third columns. [Follow the commands and inspect each output](docs/contacts-demo.md).
 
 ## Run the tests
 

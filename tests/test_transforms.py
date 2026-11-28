@@ -221,6 +221,7 @@ def test_json_text_and_number_cross_parser_chunks(service):
 
 
 def test_large_json_memory(service, tmp_path):
+    idle_peak = peak_mib(service.api.pid)
     path = tmp_path / "large.input"
     record = b'{"label":"' + b"x" * 986 + b'"}'
     count = 100000
@@ -237,4 +238,5 @@ def test_large_json_memory(service, tmp_path):
         response.raise_for_status()
         assert sum(chunk.count(b"\n") for chunk in response.iter_bytes()) == count + 1
     print(f"{path.stat().st_size} JSON bytes, {count} records: "
-          f"API {peak_mib(service.api.pid):.1f} MiB, worker {peak_mib(worker.pid):.1f} MiB peak RSS")
+          f"API {peak_mib(service.api.pid):.1f} MiB, supervisor {peak_mib(worker.pid):.1f} MiB, "
+          f"file child {service.file_peak_mib(status['id']):.1f} MiB (API pre-upload peak {idle_peak:.1f} MiB) peak RSS")

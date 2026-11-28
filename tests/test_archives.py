@@ -155,6 +155,7 @@ def test_catalog_bound_before_opening_zipfile(tmp_path):
 
 
 def test_large_zip_memory(service, tmp_path):
+    idle_peak = peak_mib(service.api.pid)
     path = tmp_path / "input.zip"
     block = (b"x" * 999 + b"\n") * 64
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive, archive.open("data.csv", "w") as member:
@@ -169,4 +170,5 @@ def test_large_zip_memory(service, tmp_path):
         response.raise_for_status()
         assert sum(map(len, response.iter_bytes())) == 64000006
     print(f"{path.stat().st_size} ZIP bytes, 64,000,006 extracted: "
-          f"API {peak_mib(service.api.pid):.1f} MiB, worker {peak_mib(worker.pid):.1f} MiB peak RSS")
+          f"API {peak_mib(service.api.pid):.1f} MiB, supervisor {peak_mib(worker.pid):.1f} MiB, "
+          f"file child {service.file_peak_mib(done['id']):.1f} MiB (API pre-upload peak {idle_peak:.1f} MiB) peak RSS")

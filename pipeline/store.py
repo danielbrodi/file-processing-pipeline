@@ -286,28 +286,39 @@ def start_step(db, job_id, position, started_at):
     return claim
 
 
-def claim(max_attempts=2):
-    """Called only by the lock holder, between jobs."""
+def interrupted_steps():
+    """Snapshot after taking the supervisor lock, before starting any children."""
+    with database() as db:
+        return db.execute("""
+            SELECT j.id, s.position, s.attempts FROM jobs j JOIN steps s ON s.job_id = j.id
+            WHERE j.state = 'PROCESSING' AND s.state = 'RUNNING' ORDER BY j.created_at, j.rowid
+        """).fetchall()
+
+
+def recover(job_id, position, attempt, max_attempts):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        # Only a predecessor could have left a running step at this point.
-        active = db.execute("""
-            SELECT j.id, s.position, s.definition, s.attempts, s.attempt_base
-            FROM jobs j JOIN steps s ON s.job_id = j.id
-            WHERE j.state = 'PROCESSING' AND s.state = 'RUNNING'
-        """).fetchone()
-        if active is not None:
-            round_count = active["attempts"] - active["attempt_base"]
-            if round_count < max_attempts:
-                return start_step(db, active["id"], active["position"], datetime.now(UTC).isoformat())
-            name = simplejson.loads(active["definition"], use_decimal=True)["step"]
-            operation = {"validate": "Validation", "transform": "Transform", "convert": "Conversion",
-                         "compress": "Compression", "decompress": "Extraction"}[name]
-            count = active["attempts"]
-            unit = "attempt" if round_count == 1 else "attempts"
-            reason = "on both attempts" if round_count == 2 else f"after {round_count} {unit}"
-            fail(db, active["id"], active["position"], count, f"{operation} interrupted {reason}", "INTERRUPTED")
+        active = db.execute(f"SELECT definition, attempt_base FROM steps WHERE {ACTIVE_STEP}",
+                            (job_id, position, attempt)).fetchone()
+        if active is None:  # Cancellation can win before the replacement starts.
+            return None
+        count = attempt - active["attempt_base"]
+        if count < max_attempts:
+            return start_step(db, job_id, position, datetime.now(UTC).isoformat())
+        name = simplejson.loads(active["definition"], use_decimal=True)["step"]
+        operation = {"validate": "Validation", "transform": "Transform", "convert": "Conversion",
+                     "compress": "Compression", "decompress": "Extraction"}[name]
+        unit = "attempt" if count == 1 else "attempts"
+        reason = "on both attempts" if count == 2 else f"after {count} {unit}"
+        fail(db, job_id, position, attempt, f"{operation} interrupted {reason}", "INTERRUPTED")
+    log_event("step_failed", job_id, position=position, step=name, attempt=attempt, cause="interruption")
+    return None
 
+
+def claim():
+    """Claim only queued work. A different job may have a healthy RUNNING child."""
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         job = db.execute("""
             SELECT id, started_at FROM jobs WHERE state = 'PENDING' ORDER BY created_at, rowid LIMIT 1
         """).fetchone()
@@ -320,8 +331,6 @@ def claim(max_attempts=2):
             db.execute("UPDATE jobs SET state = 'PROCESSING', started_at = ? WHERE id = ?", (job_start, job["id"]))
             claimed = start_step(db, job["id"], pending["position"], started)
 
-    if active is not None:
-        log_event("step_failed", active["id"], position=active["position"], step=name, attempt=count, cause="interruption")
     return claimed
 
 

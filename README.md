@@ -2,7 +2,7 @@
 
 Upload a CSV, JSON or ZIP file of up to 100 MB with the steps you want to run. The API returns a job ID as soon as the file and instructions are saved. Use that ID to follow progress, download a step's output or collect the final result. For example, a contacts pipeline can select two columns, convert them to JSON, gzip the file and notify another service when the download is ready.
 
-**Stack** · Python 3.13, FastAPI, SQLite and a shared Docker volume. One file worker runs jobs in order on a single host. A separate process delivers webhooks.
+**Stack** · Python 3.13, FastAPI, SQLite and a shared Docker volume. A file supervisor runs up to two jobs concurrently on one host. Steps within each job run in order. Set `PIPELINE_FILE_WORKERS=1` for serial processing. A separate process delivers webhooks.
 
 ## Try it with a CSV
 

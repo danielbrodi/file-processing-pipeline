@@ -1,5 +1,6 @@
-"""Maintenance run only by the worker lock holder, between jobs."""
+"""Bounded maintenance run only by the file supervisor."""
 import errno
+import json
 import os
 import re
 import time
@@ -106,12 +107,15 @@ class Maintenance:
                 db.execute("UPDATE retention_setup SET scanned = 1")
                 self.entries = None
 
-    def batch(self):
+    def batch(self, live_jobs=()):
         self.discover()
         with store.database() as db:
             due = db.execute("""
-                SELECT id,path FROM files WHERE cleanup_at <= ? ORDER BY cleanup_at,id LIMIT ?
-            """, (retention.now(), BATCH)).fetchall()
+                SELECT f.id,f.path FROM files f WHERE f.cleanup_at <= ? AND NOT EXISTS (
+                    SELECT 1 FROM job_files u WHERE u.file_id = f.id
+                    AND u.job_id IN (SELECT value FROM json_each(?)))
+                ORDER BY f.cleanup_at,f.id LIMIT ?
+            """, (retention.now(), json.dumps(list(live_jobs)), BATCH)).fetchall()
         for row in due:
             try:
                 collect(row["id"], row["path"])

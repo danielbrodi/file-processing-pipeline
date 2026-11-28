@@ -1,5 +1,4 @@
 import json
-import signal
 
 import pytest
 
@@ -35,7 +34,7 @@ def test_downstream_stop_retains_committed_output(timed, api_keys, monkeypatch, 
     assert client.get(url + "/steps/2/result").status_code == 404
     if terminal == "CANCELLED":
         assert client.post(url + "/cancel").json()["state"] == terminal
-    worker.send_signal(signal.SIGCONT)
+    timed.continue_stopped(worker)
     done = timed.wait_state(url, terminal)
     assert done["steps"][0]["result_url"] == step_url
     assert done["steps"][1]["result_url"] is done["result_url"] is None

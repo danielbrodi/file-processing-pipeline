@@ -18,7 +18,7 @@
 
 With chunked multipart uploads and no `Content-Length`, the exact-limit CSV returned `202`. A 100,000,001-byte file returned `413` and left the job queue empty. [CSV limit and memory tests](tests/test_jobs.py) · [JSON measurement](tests/test_transforms.py) · [ZIP measurement](tests/test_archives.py)
 
-**Processing records within one file.** We kept the transform sequential after comparing three ways to select `name,email` from a 100,000,000-byte CSV with 2,324,392 four-field contact records. The current implementation reads, projects and writes one logical record at a time. The alternatives used the same reader and writer, sent batches of 4,096 complete records to two threads or two processes, and collected up to four outstanding batches in input order. [Record reader and writer](pipeline/conversion.py) · [Field selection](pipeline/steps.py)
+**Processing records within one file.** The service reads, projects and writes one logical record at a time. Our first experiment selected `name,email` from a 100,000,000-byte CSV with 2,324,392 four-field contact records. The alternatives used the same reader and writer, sent batches of 4,096 complete records to two threads or two processes, and collected up to four outstanding batches in input order. [Record reader and writer](pipeline/conversion.py) · [Field selection](pipeline/steps.py)
 
 | Transform implementation | Median time |
 | --- | ---: |
@@ -26,7 +26,9 @@ With chunked multipart uploads and no `Content-Length`, the exact-limit CSV retu
 | Two threads | 10.82 s |
 | Two processes | 11.88 s |
 
-Each implementation ran three times in rotating order on Linux with eight logical CPUs and CPython 3.13.18 (GIL enabled). Timing covered CSV reading through output sync, excluding upload and job tracking. All nine outputs matched the SHA-256 of the expected CSV, including record order. Batching took longer for this field selection. A more CPU-intensive transform would warrant its own measurement.
+Each implementation ran three times in rotating order on Linux with eight logical CPUs and CPython 3.13.18 (GIL enabled). Timing covered CSV reading through output sync, excluding upload and job tracking. All nine outputs matched the SHA-256 of the expected CSV, including record order.
+
+In a second experiment, we found the first complete CSV record boundary at or after the midpoint. Two processes then opened the same file, each parsed its own byte range, and we joined their outputs in input order. This let both processes parse CSV and avoided sending decoded records between processes. Across four paired runs on the same input, median time was 9.64 s sequentially and 6.80 s with two ranges, including the boundary scan, ordered merge and final disk sync. Each pair produced byte-identical files.
 
 ---
 
@@ -58,6 +60,8 @@ Each implementation ran three times in rotating order on Linux with eight logica
 
 **Collection:** Terminal transitions schedule files for cleanup. The supervisor takes up to 32 indexed candidates per batch. It excludes files referenced by live child jobs before applying the limit, so cancellation protects a paused writer and unrelated due files can still be reclaimed. It records a deletion intent, unlinks and syncs the parent directory, then acknowledges deletion in SQLite. Replaying an intent succeeds when the path is already gone.
 
+I would give each stored file an identity in the first schema and record which jobs use it. Adding retention later meant rebuilding those relationships from job and step paths and scanning historical attempt filenames for orphans. The upgrade test shows why the references matter: two jobs share one CSV, and cleanup must keep it until the later deadline. [Reference migration](pipeline/retention.py) · [Historical inventory](pipeline/cleanup.py) · [Shared-file upgrade test](tests/test_retention.py)
+
 ---
 
 ## 4. Progress Tracking
@@ -72,4 +76,8 @@ Each implementation ran three times in rotating order on Linux with eight logica
 
 ## 5. One Thing I Would Do Differently With More Time
 
-I would give each stored artifact an identity in the first schema and record which jobs use it. Validation can pass its input path through unchanged, so one file can be the upload, a completed step's output and the published result. Adding retention later required rebuilding those relationships from job and step paths and scanning historical attempt filenames for orphans. The upgrade test recreates two jobs sharing one CSV. Cleanup must preserve the bytes until the later job's deadline. Recording those references at creation would have made the retention migration smaller. [Reference migration](pipeline/retention.py) · [Historical inventory](pipeline/cleanup.py) · [Shared-file upgrade test](tests/test_retention.py)
+With more time, I would add selective parallel processing for large CSV files. When the first benchmark showed that sending batches to other processes took longer, I asked whether each process could open the file and read its own range. In hindsight, I would have compared both approaches when designing the worker pool. They make different parts of the same transform parallel.
+
+I also wanted to know what a second client would experience. We tested a 100 MB contacts file with 2.32 million records and a 1 MB file that arrived one second later. Giving the large file two processes and reserving one for the small file cut the large job's median processing time from 9.38 to 6.54 seconds, including the boundary scan and ordered merge. The small job finished in 116 ms from arrival. In a separate run with only two slots, assigning both to the large file made the small job wait 5.83 seconds just to start.
+
+Before shipping this, I would use a sustained mix of file sizes to decide when splitting is worth the temporary disk space and how much capacity to reserve for other jobs. I would also test cancellation and worker crashes during the merge so a retry can discard partial files and publish one complete result.

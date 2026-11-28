@@ -189,8 +189,8 @@ def lookup(job_id, owner_id):
         if job is None:
             return None
         steps = db.execute("""
-            SELECT position, definition, state, attempts, error, started_at, finished_at, progress_percent FROM steps
-            WHERE job_id = ? ORDER BY position
+            SELECT s.*, f.state AS file_state FROM steps s LEFT JOIN files f ON f.path = s.output_file
+            WHERE s.job_id = ? ORDER BY s.position
         """, (job_id,)).fetchall()
         delivery = db.execute("SELECT * FROM deliveries WHERE job_id = ?", (job_id,)).fetchone()
         result = {**job, "steps": steps}
@@ -212,8 +212,8 @@ def cancel(job_id, owner_id):
         job = db.execute("SELECT state FROM jobs WHERE id = ? AND owner_id = ?", (job_id, owner_id)).fetchone()
         if job is None or job["state"] not in ("PENDING", "PROCESSING"):
             return job["state"] if job else None
-        finished = datetime.now(UTC).isoformat()
-        db.execute("UPDATE jobs SET state = 'CANCELLED', finished_at = ? WHERE id = ?", (finished, job_id))
+        finished = datetime.fromtimestamp(retention.now(), UTC).isoformat()
+        finish_unsuccessful_job(db, job_id, "CANCELLED", finished)
         db.execute("""
             UPDATE steps SET state = 'SKIPPED', finished_at = CASE WHEN state = 'RUNNING' THEN ? END
             WHERE job_id = ? AND state IN ('PENDING', 'RUNNING')
@@ -241,8 +241,13 @@ def check_attempt(step, percent=None):
             raise InactiveAttempt
 
 
+def finish_unsuccessful_job(db, job_id, state, finished):
+    db.execute("UPDATE jobs SET state = ?, finished_at = ?, intermediate_expires = ? WHERE id = ?",
+               (state, finished, retention.intermediate_deadline(finished), job_id))
+
+
 def fail(db, job_id, position, attempt, error):
-    finished = datetime.now(UTC).isoformat()
+    finished = datetime.fromtimestamp(retention.now(), UTC).isoformat()
     changed = db.execute(f"UPDATE steps SET state = 'FAILED', error = ?, finished_at = ? WHERE {ACTIVE_STEP}",
                          (error, finished, job_id, position, attempt)).rowcount
     if not changed:
@@ -251,7 +256,7 @@ def fail(db, job_id, position, attempt, error):
         UPDATE steps SET state = 'SKIPPED'
         WHERE job_id = ? AND position > ? AND state = 'PENDING'
     """, (job_id, position))
-    db.execute("UPDATE jobs SET state = 'FAILED', finished_at = ? WHERE id = ?", (finished, job_id))
+    finish_unsuccessful_job(db, job_id, "FAILED", finished)
     retention.schedule_job(db, job_id)
 
 
@@ -338,6 +343,7 @@ def complete_step(step, output_file, output_format, webhook_attempts, validated_
                           VALUES (?,?,?,?,?,?)""",
                        (step.job_id, next_position, uuid4().hex, lifetime, webhook_attempts, publication_time))
         db.execute("""UPDATE jobs SET state = 'COMPLETED', result_file = ?, result_format = ?,
-                   finished_at = ?, result_expires = ? WHERE id = ?""",
-                   (output_file, output_format, handoff_at, publication_time + lifetime, step.job_id))
+                   finished_at = ?, result_expires = ?, intermediate_expires = ? WHERE id = ?""",
+                   (output_file, output_format, handoff_at, publication_time + lifetime,
+                    retention.intermediate_deadline(handoff_at), step.job_id))
         retention.schedule_job(db, step.job_id)

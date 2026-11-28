@@ -218,11 +218,33 @@ When upgrading a 3.1 volume, stop the running services with `docker compose stop
 
 ## Result retention
 
+### Download a completed step
+
+The owner can download a completed file step while the next step runs, or inspect its output after a later failure. Poll for the step's `result_url` and download it with the same bearer key. The endpoint is `GET /jobs/{id}/steps/{index}/result`, with a zero-based index. This POSIX shell example uses `jq`.
+
+```sh
+job_id=$(curl -fsS -H "Authorization: Bearer $API_KEY" -F "file=@examples/products.json;type=application/json" -F "pipeline=<examples/transform-to-csv.json" http://127.0.0.1:8000/jobs | jq -r .id)
+while true; do
+  status=$(curl -fsS -H "Authorization: Bearer $API_KEY" "http://127.0.0.1:8000/jobs/$job_id") || break
+  step_url=$(printf '%s\n' "$status" | jq -r '.steps[0].result_url // empty')
+  if [ -n "$step_url" ]; then
+    curl -fsS -H "Authorization: Bearer $API_KEY" "http://127.0.0.1:8000$step_url"
+    break
+  fi
+  printf '%s\n' "$status" | jq -e '.state == "PENDING" or .state == "PROCESSING"' >/dev/null || break
+  sleep 1
+done
+```
+
+Each step URL lasts throughout active processing and for one hour after the job finishes, fails or is cancelled. Set `PIPELINE_INTERMEDIATE_RETENTION_SECONDS` to a positive integer to change that window for future terminal transitions. The final result URL follows its own deadline. Webhook retries extend only the final result. A step without published output (including `notify`) returns `409`. An expired or historically reclaimed output returns `410`. An unexpectedly missing in-window published file is a storage error (`500`).
+
+### Download the final result
+
 Results are available for 24 hours after publication by default. Set `PIPELINE_RESULT_RETENTION_SECONDS` to a positive integer and recreate the services to change the lifetime for future results. Poll the owner's status URL for the UTC `result_expires_at` deadline. It is null before publication and while delivery is pending, sending or waiting to retry. While held, the published result stays downloadable. Successful and failed delivery both guarantee a full retention window from delivery finish, using the lifetime saved at publication. The later of this deadline and the original deadline applies.
 
 At the deadline, status still reports `COMPLETED` with its step history, `result_url` becomes null and new owner downloads receive `410 Gone`. A download admitted before the deadline can finish. Another owner's key continues to receive `404`.
 
-The worker reclaims input and intermediate files after a job reaches a terminal state. A file shared with a live input or retained result stays on disk. Physical deletion runs between jobs and while idle. On older volumes, a completed result with an unknown publication time gets 24 hours from the first upgrade. Restarting the services preserves that deadline. [Retention tests](tests/test_retention.py)
+The worker can reclaim an upload once the job ends and no published output needs its bytes. A file shared by several outputs stays on disk until their last deadline. Physical deletion runs between jobs and while idle. On older volumes, a completed final result with an unknown publication time gets 24 hours from the first upgrade. Restarting the services preserves that deadline. [Retention tests](tests/test_retention.py)
 
 For the first upgrade from a version without retention, finish active uploads, run `docker compose stop api worker`, then `docker compose up --build -d` with the same data volume. Older upload handlers did not take the lock used during the initial orphan inventory.
 

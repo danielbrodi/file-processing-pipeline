@@ -24,10 +24,12 @@ With chunked multipart uploads and no `Content-Length`, the exact-limit CSV retu
 
 ## 3. File Cleanup Strategy
 
+- **Completed step downloads** — If a transform succeeds and conversion fails, the owner can inspect the exact file conversion received, even after the job fails. Downloads reuse files the worker already wrote. Keeping those bytes on disk longer costs storage, especially when many jobs finish close together. A configurable one-hour window from job finish gives owners time to investigate and limits how long those files accumulate. Each step URL expires independently of the final URL and webhook retries. Cleanup keeps a shared file until every live reference releases it.
+
 - **File identity** — SQLite keeps one file record per relative path, including the upload name when applicable, type, size, creation time and expiry. A job can use the same file as an input, a validation output and a published result. Any active job or retained result protects its copy.
 - **Inputs and attempts** — Reserve upload names before writing or renaming, and reserve generated outputs when claiming each attempt. Keep active jobs' files through recovery. A handled write failure still releases partial output before recording failure, which can free space for the SQLite update.
 - **Collection** — Terminal transitions schedule files for cleanup. The worker takes up to 32 indexed candidates per batch between jobs. It records a deletion intent, unlinks and syncs the parent directory, then acknowledges deletion in SQLite. Replaying an intent succeeds when the path is already gone.
-- **Downloads** — Persist the retention deadline at publication. The default lifetime is 86,400 seconds. A download opens the file and checks the deadline before serving the body. Its open descriptor keeps the bytes readable during unlink. [Retention tests](tests/test_retention.py)
+- **Final result downloads** — Persist the retention deadline at publication. The default lifetime is 86,400 seconds. Each download opens the file and checks its URL's deadline before serving the body. Its open descriptor keeps the bytes readable during unlink. [Retention tests](tests/test_retention.py)
 - **Delivery hold** — Protect the published result from expiry and deletion while notification is pending, sending or waiting to retry. At success, permanent failure or exhaustion, give the owner a full window from delivery finish using the configured lifetime recorded at publication. Keep the original deadline if later. The same transaction reschedules cleanup.
 
 ## 4. Progress Tracking

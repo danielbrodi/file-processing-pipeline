@@ -30,6 +30,7 @@ def timed(service, monkeypatch):
     service.api.wait(timeout=10)
     monkeypatch.setattr(store, "DATA", service.data)
     monkeypatch.setenv("PIPELINE_RESULT_RETENTION_SECONDS", "30")
+    monkeypatch.setenv("PIPELINE_INTERMEDIATE_RETENTION_SECONDS", "10")
     clock(service, 0)
     service.start_api("tests.retention_service:app")
     return service
@@ -79,6 +80,8 @@ def test_contacts_retention_and_metadata(timed, api_keys):
     assert original["original_name"] == "products.csv" and original["bytes"] == len(data)
     assert [f["content_type"] for f in files] == ["text/csv", "text/csv", "application/json", "application/gzip"]
     assert all(f["created_at"] and f["bytes"] > 0 for f in files)
+    assert all(s["result_url"] for s in done["steps"])
+    clock(service, 10)
     until(lambda: all(file_record(f["path"])["state"] == "DELETED" for f in files[:3]))
     assert all(not (service.data / f["path"]).exists() for f in files[:3])
     expected = datetime.fromtimestamp(BASE + 30, UTC).isoformat()
@@ -88,7 +91,8 @@ def test_contacts_retention_and_metadata(timed, api_keys):
     assert len(response.content) == result["bytes"] and len(json.loads(gzip.decompress(response.content))) == 2
     clock(service, 30)
     status = service.client.get(url).json()
-    assert status == {**done, "result_url": None}
+    assert status == {**done, "result_url": None,
+                      "steps": [{**s, "result_url": None} for s in done["steps"]]}
     assert service.client.get(url + "/result").status_code == 410
     headers = {"Authorization": f"Bearer {api_keys['owner-b']}"}
     assert service.client.get(url + "/result", headers=headers).status_code == 404
@@ -96,7 +100,8 @@ def test_contacts_retention_and_metadata(timed, api_keys):
     assert not (service.data / result["path"]).exists()
 
 
-def test_admitted_download_finishes_across_unlink(timed):
+@pytest.mark.parametrize("endpoint", ["/result", "/steps/0/result"])
+def test_admitted_download_finishes_across_unlink(timed, endpoint):
     service = timed
     contents = b"sku\n" + b"tea\n" * 100_000
     url = submit_file(service, zipped([("items.csv", contents)]), "zip", [extract("csv"), validate_as("csv")])
@@ -111,13 +116,13 @@ def test_admitted_download_finishes_across_unlink(timed):
     pause = service.data / "pause-download"
     pause.touch()
     with ThreadPoolExecutor(1) as pool:
-        ongoing = pool.submit(service.client.get, url + "/result")
+        ongoing = pool.submit(service.client.get, url + endpoint)
         try:
             until((service.data / "body-started").exists)
             clock(service, 30)
             until(lambda: file_record(path)["state"] == "DELETED")
             assert not (service.data / path).exists()
-            assert service.client.get(url + "/result").status_code == 410
+            assert service.client.get(url + endpoint).status_code == 410
         finally:
             pause.unlink()
         assert ongoing.result().raise_for_status().content == contents
@@ -296,6 +301,8 @@ def test_restart_retains_intermediate_and_reclaims_interrupted_attempt(timed):
     assert (service.data / attempt).is_file()
     for path in (job_id + ".json", intermediate, attempt):
         assert file_record(path)["cleanup_at"] is None
+    assert service.client.get(url + "/steps/1/result").status_code == 409
+    assert service.client.get(url).json()["steps"][1]["result_url"] is None
     clock(service, 7 * 86400)
     writer.kill()
     writer.wait(timeout=10)
@@ -304,6 +311,8 @@ def test_restart_retains_intermediate_and_reclaims_interrupted_attempt(timed):
     assert [s["attempts"] for s in done["steps"]] == [1, 2]
     assert service.client.get(done["result_url"]).text.splitlines() == ["sku,label", "0017,GREEN"]
     until(lambda: file_record(attempt)["state"] == "DELETED")
+    assert service.client.get(done["steps"][0]["result_url"]).raise_for_status().json() == [{"sku": "0017", "label": "GREEN"}]
+    clock(service, 7 * 86400 + 10)
     until(lambda: file_record(intermediate)["state"] == "DELETED")
     assert not (service.data / attempt).exists() and not (service.data / intermediate).exists()
 

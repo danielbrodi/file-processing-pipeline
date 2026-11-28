@@ -28,7 +28,7 @@ Schema initialization backfills formats for pre-2.3 volumes. Known inputs and va
 
 Archive steps reuse this handoff. Extraction records a CSV or JSON path within a service-owned job directory. Gzip closes its writer to emit the trailer before syncing and publishing `csv.gz` or `json.gz`. A subsequent worker reads the committed path and format, including the job subdirectory. [Archive steps](../pipeline/archives.py) · [Recovery tests](../tests/test_archives.py)
 
-A crash during processing leaves the client seeing `PROCESSING` without a result link. The replacement acquires the released lock and checks the running step's attempt count against `PIPELINE_MAX_STEP_ATTEMPTS`. It retries with a fresh start and progress measurement, or records terminal failure and skips later pending steps if the budget is exhausted. The [crash tests](../tests/test_jobs.py) kill conversion at entry and after writing JSON and verify that validation's entire row survives recovery. The [transform tests](../tests/test_transforms.py) interrupt JSON-to-CSV conversion and verify that the replacement publishes CSV from the saved JSON intermediate.
+A crash during processing leaves the client seeing `PROCESSING`. Earlier completed outputs remain downloadable. The interrupted attempt has no link. The replacement acquires the released lock and checks the running step's attempt count against `PIPELINE_MAX_STEP_ATTEMPTS`. It retries with a fresh start and progress measurement, or records terminal failure and skips later pending steps if the budget is exhausted. The [crash tests](../tests/test_jobs.py) kill conversion at entry and after writing JSON and verify that validation's entire row survives recovery. The [transform tests](../tests/test_transforms.py) interrupt JSON-to-CSV conversion and verify that the replacement publishes CSV from the saved JSON intermediate.
 
 ## Cancellation, progress and timing
 
@@ -41,6 +41,8 @@ On upgrade, a first step's start is a known job start only when it has exactly o
 When conversion raises a write error, the worker deletes the current attempt's output before it opens the transaction to record the failure. The [disk-full regression test](../tests/test_jobs.py) checks this order with a simulated write error and verifies the result endpoint returns `409`.
 
 ## Retention and restartable deletion
+
+Step downloads use the output path and format committed with a completed file step. Status and download admission use the job's intermediate deadline, persisted from its terminal timestamp. The cleanup query accounts for both step and final-result references to the same path. A webhook hold protects only the final URL. [Download tests](../tests/test_step_downloads.py)
 
 The API holds one of 32 shared upload locks from before reserving the temporary path through enqueue. Waiting for a stripe runs in the thread pool. The API reserves the final path before rename. Enqueue binds it to the job and retires the temporary reservation. Cleanup must acquire the matching exclusive lock without waiting and recheck the file's uses before collecting it. Process death releases the lock.
 

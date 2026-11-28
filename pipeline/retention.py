@@ -25,8 +25,39 @@ def available(job):
     return job["state"] == "COMPLETED" and (job["result_expires"] is None or now() < job["result_expires"])
 
 
+def intermediate_lifetime():
+    return positive_setting("PIPELINE_INTERMEDIATE_RETENTION_SECONDS", 3600)
+
+
+def intermediate_deadline(finished_at):
+    # Older terminal jobs can lack a finish time. They get no fresh window.
+    if finished_at is None:
+        return 0
+    finished = datetime.fromisoformat(finished_at)
+    if finished.tzinfo is None:
+        finished = finished.replace(tzinfo=UTC)
+    return finished.timestamp() + intermediate_lifetime()
+
+
+def published(step):
+    return step["state"] == "COMPLETED" and step["output_file"] is not None and step["output_format"] is not None
+
+
+def step_available(job, step, at):
+    if not published(step) or step["file_state"] in ("DELETING", "DELETED"):
+        return False
+    if job["state"] in ("PENDING", "PROCESSING"):
+        return True
+    return job["intermediate_expires"] is not None and at < job["intermediate_expires"]
+
+
 def schema(db):
     columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+    intermediate_lifetime()  # Reject invalid configuration before accepting work.
+    if "intermediate_expires" not in columns:
+        db.execute("ALTER TABLE jobs ADD COLUMN intermediate_expires REAL")
+    db.execute("""CREATE INDEX IF NOT EXISTS missing_step_deadlines ON jobs(id)
+        WHERE intermediate_expires IS NULL AND state IN ('COMPLETED','FAILED','CANCELLED')""")
     if "result_expires" not in columns:
         db.execute("ALTER TABLE jobs ADD COLUMN result_expires REAL")
         db.execute("ALTER TABLE jobs ADD COLUMN files_indexed INTEGER NOT NULL DEFAULT 0")
@@ -63,12 +94,15 @@ def schedule(db, file_id, at):
     uses = db.execute("""
         SELECT MAX(j.state IN ('PENDING','PROCESSING') OR
                    (j.result_file = f.path AND d.state IN ('PENDING','SENDING','RETRY_WAIT'))) AS active,
-               MAX(CASE WHEN j.result_file = f.path THEN j.result_expires END) AS deadline
+               MAX(CASE WHEN j.result_file = f.path THEN j.result_expires END) AS final_deadline,
+               MAX(CASE WHEN s.position IS NOT NULL AND f.state = 'LIVE'
+                        THEN j.intermediate_expires END) AS step_deadline
         FROM job_files u JOIN jobs j ON j.id = u.job_id JOIN files f ON f.id = u.file_id
         LEFT JOIN deliveries d ON d.job_id = j.id
+        LEFT JOIN steps s ON s.job_id = j.id AND s.output_file = f.path AND s.state = 'COMPLETED'
         WHERE u.file_id = ?
     """, (file_id,)).fetchone()
-    due = uses["deadline"] if uses["deadline"] is not None else at
+    due = max((value for value in (uses["final_deadline"], uses["step_deadline"]) if value is not None), default=at)
     if uses["active"]:
         due = None
     db.execute("UPDATE files SET expires_at = ?, cleanup_at = ? WHERE id = ? AND state = 'LIVE'", (due, due, file_id))
@@ -107,7 +141,7 @@ def migrate(database, root):
         with database() as db:
             jobs = db.execute("SELECT * FROM jobs WHERE files_indexed = 0 ORDER BY id LIMIT 32").fetchall()
             if not jobs:
-                return
+                break
             setup = db.execute("SELECT * FROM retention_setup").fetchone()
         for job in jobs:
             with database() as db:
@@ -138,6 +172,20 @@ def migrate(database, root):
                             published = published.replace(tzinfo=UTC)
                         deadline = published.timestamp() + setup["upgrade_lifetime"]
                     db.execute("UPDATE jobs SET result_expires = ? WHERE id = ?", (deadline, job["id"]))
+                schedule_job(db, job["id"])
+
+    # A previous cleaner may already have reclaimed a published step. Keep its
+    # file tombstone and reschedule surviving references without resetting the clock.
+    while True:
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            jobs = db.execute("""SELECT id,finished_at FROM jobs WHERE intermediate_expires IS NULL
+                AND state IN ('COMPLETED','FAILED','CANCELLED') ORDER BY id LIMIT 32""").fetchall()
+            if not jobs:
+                return
+            for job in jobs:
+                db.execute("UPDATE jobs SET intermediate_expires = ? WHERE id = ?",
+                           (intermediate_deadline(job["finished_at"]), job["id"]))
                 schedule_job(db, job["id"])
 
 

@@ -34,6 +34,10 @@ Today two independent jobs, such as a report and an export, can run concurrently
 
 A benchmark of the worker pool at `389551f` submitted six simultaneous CSV-to-JSON jobs on eight logical CPUs. Each input contained 70,000 rows and 2,730,015 bytes. With a fresh volume and warmup, three trials per setting gave median batch completion times of 4.153 seconds with one slot and 2.544 seconds with two, measured from the earliest job creation to the last finish. The median of the per-batch mean queue waits fell from 1.805 to 0.849 seconds. These figures describe that local workload.
 
+**Worker count.** Two slots let a second job make progress while the first is still processing. Each active file process uses memory and shares the host's CPU and disk bandwidth. Peak disk usage can also rise when several jobs write intermediate files at the same time.
+
+**Queue order.** Time spent uploading gives a job no head start. Once the complete file is saved, the API sets `created_at` as it enqueues the job in SQLite. The job becomes eligible for processing when that transaction commits. A free slot takes the oldest pending job by `created_at`, breaking ties by `rowid`. A large file already in the queue keeps its place as smaller files arrive. A short job can therefore wait behind longer jobs when all slots are busy. [Upload acceptance](../pipeline/api.py) · [Job selection](../pipeline/store.py)
+
 ### File-attempt deadlines
 
 The claim transaction records the configured seconds, the UTC deadline and the Linux boot ID and boot-clock deadline. The boot clock includes host suspend time. On takeover, the supervisor uses that clock on the same boot and UTC across a reboot, where accuracy depends on the host wall clock. It saves the takeover verdict before waiting for slots. A second restart or a smaller pool preserves the first observation. A legacy running attempt with no deadline follows interruption recovery.

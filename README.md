@@ -23,17 +23,20 @@ $job = curl.exe -fsS -H "Authorization: Bearer $API_KEY" -F "file=@examples/inve
 $job
 ```
 
-Poll until this prints `COMPLETED`. If it prints `FAILED`, inspect `$status.error`.
+Run this block once. It checks the job every second and downloads the JSON when the job completes.
 
 ```powershell
-$status = Invoke-RestMethod "$api$($job.status_url)" -Headers $auth
-$status.state
-```
+do {
+    $status = Invoke-RestMethod "$api$($job.status_url)" -Headers $auth -ErrorAction Stop
+    $status.state
+    if ($status.state -in 'PENDING', 'PROCESSING') { Start-Sleep -Seconds 1 }
+} while ($status.state -in 'PENDING', 'PROCESSING')
 
-Download the result.
-
-```powershell
-curl.exe -fsS -H "Authorization: Bearer $API_KEY" "$api$($status.result_url)"
+if ($status.state -eq 'COMPLETED') {
+    curl.exe -fsS -H "Authorization: Bearer $API_KEY" "$api$($status.result_url)"
+} else {
+    Write-Error "Job ended in state $($status.state). $($status.error)"
+}
 ```
 
 </details>
@@ -52,18 +55,22 @@ printf '%s\n' "$job"
 status_url=$(printf '%s' "$job" | jq -ej '.status_url')
 ```
 
-Poll until this prints `COMPLETED`. If it prints `FAILED`, inspect the `error` in `$status`.
+Run this block once. It checks the job every second and downloads the JSON when the job completes.
 
 ```sh
-status=$(curl -fsS -H "Authorization: Bearer $API_KEY" "$api$status_url")
-printf '%s\n' "$status" | jq -r '.state'
-```
-
-Download the result.
-
-```sh
-result_url=$(printf '%s' "$status" | jq -ej '.result_url')
-curl -fsS -H "Authorization: Bearer $API_KEY" "$api$result_url"
+while true; do
+    status=$(curl -fsS -H "Authorization: Bearer $API_KEY" "$api$status_url") || break
+    state=$(printf '%s\n' "$status" | jq -ej '.state') || break
+    printf '%s\n' "$state"
+    case "$state" in
+        PENDING|PROCESSING) sleep 1 ;;
+        COMPLETED)
+            result_url=$(printf '%s\n' "$status" | jq -ej '.result_url') || break
+            curl -fsS -H "Authorization: Bearer $API_KEY" "$api$result_url"
+            break ;;
+        *) printf '%s\n' "$status" | jq -r '.error // .state' >&2; break ;;
+    esac
+done
 ```
 
 </details>

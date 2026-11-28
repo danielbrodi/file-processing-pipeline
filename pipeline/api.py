@@ -153,17 +153,27 @@ def cancel(job_id: str, owner: Owner):
 
 
 class ResultResponse(FileResponse):
-    def __init__(self, job):
+    def __init__(self, job, index=None):
         self.job = job
-        fmt = job["result_format"]
-        super().__init__(retention.safe_path(store.DATA, job["result_file"]), media_type=retention.MEDIA_TYPES[fmt],
-                         filename=f"{job['id']}.{fmt}", headers={"Cache-Control": "private, no-store"})
+        self.index = index
+        if index is None:
+            path, fmt = job["result_file"], job["result_format"]
+            filename = f"{job['id']}.{fmt}"
+        else:
+            step = job["steps"][index]
+            path, fmt = step["output_file"], step["output_format"]
+            filename = f"{job['id']}.step-{index}.{fmt}"
+        super().__init__(retention.safe_path(store.DATA, path), media_type=retention.MEDIA_TYPES[fmt],
+                         filename=filename, headers={"Cache-Control": "private, no-store"})
 
-    async def available(self):
+    async def available(self, *, refresh=False):
         job = self.job
-        if job["result_expires"] is None:
-            # A delivery could have finished and its grace period elapsed since lookup.
+        # Open-ended eligibility (active job or delivery hold) can become time-limited
+        # between the route's lookup and opening the descriptor.
+        if refresh or job["state"] == "PROCESSING" or job["result_expires"] is None:
             job = await run_in_threadpool(store.lookup, job["id"], job["owner_id"])
+        if self.index is not None:
+            return retention.step_available(job, job["steps"][self.index], retention.now())
         return retention.available(job)
 
     async def __call__(self, scope, receive, send):
@@ -172,8 +182,13 @@ class ResultResponse(FileResponse):
         try:
             source = await run_in_threadpool(open, self.path, "rb")
         except FileNotFoundError:
-            if await self.available():
-                raise
+            if await self.available(refresh=True):
+                if self.index is None:
+                    raise
+                log_event("step_output_missing", self.job["id"], step_index=self.index)
+                response = JSONResponse({"detail": "Result storage error"}, status_code=500,
+                                        headers={"Cache-Control": "no-store"})
+                return await response(scope, receive, send)
         else:
             with source:
                 if await self.available():
@@ -193,3 +208,16 @@ def download(job_id: str, owner: Owner):
     if not retention.available(job):
         raise HTTPException(410, "Result expired", headers={"Cache-Control": "no-store"})
     return ResultResponse(job)
+
+
+@app.get("/jobs/{job_id}/steps/{index:int}/result")
+def download_step(job_id: str, index: int, owner: Owner):
+    job = find_job(job_id, owner)
+    if index >= len(job["steps"]):
+        raise HTTPException(404, "Unknown step")
+    step = job["steps"][index]
+    if not retention.published(step):
+        raise HTTPException(409, "Step result unavailable", headers={"Cache-Control": "no-store"})
+    if not retention.step_available(job, step, retention.now()):
+        raise HTTPException(410, "Step result expired", headers={"Cache-Control": "no-store"})
+    return ResultResponse(job, index)

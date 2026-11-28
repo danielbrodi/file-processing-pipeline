@@ -82,6 +82,15 @@ if __name__ == "__main__":
             stop()
 
     cleanup.unlink_file = observed_unlink
+    if point == "conversion-entry":
+        write_records = worker.write_records
+
+        def pause_conversion(source, output, input_format, output_format, params, progress):
+            if params is None:
+                stop()
+            return write_records(source, output, input_format, output_format, params, progress)
+
+        worker.write_records = pause_conversion
     if point == "dispatcher":
         dispatcher.run()
     else:

@@ -21,10 +21,13 @@ def timing(row, running, now):
 
 def job_status(job):
     now = datetime.now(UTC)
+    at = retention.now()
     steps = [
         {**simplejson.loads(row["definition"], use_decimal=True),
          "state": row["state"], "attempts": row["attempts"], "error": row["error"],
          "progress_percent": row["progress_percent"],
+         "result_url": (f"/jobs/{job['id']}/steps/{row['position']}/result"
+                        if retention.step_available(job, row, at) else None),
          **timing(row, row["state"] == "RUNNING", now)}
         for row in job["steps"]
     ]

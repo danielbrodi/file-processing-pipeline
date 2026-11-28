@@ -84,7 +84,7 @@ def test_cancel_races_publication(service, cancel_first, monkeypatch):
     assert utc(status["started_at"]) == utc(previous["started_at"])
     elapsed = utc(status["finished_at"]) - utc(status["started_at"])
     assert status["duration_ms"] == elapsed // timedelta(milliseconds=1)
-    until(lambda: not (service.data / f"{job_id}.csv").exists())
+    assert client.get(previous["result_url"]).raise_for_status().content == CSV_A
 
 
 def test_cancel_during_conversion_accepts_another_upload(service):

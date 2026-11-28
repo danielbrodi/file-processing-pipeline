@@ -50,6 +50,9 @@ def test_ambiguous_ack_and_due_order_across_restart(receiver, timed, api_keys):
                                    "error": "Delivery transport error", "next_attempt_at": timestamp(30.5)}
     assert waiting["steps"][-1]["state"] == "PENDING" and waiting["current_step_index"] is None
     assert waiting["result_expires_at"] is None and waiting["error"] is None
+    assert waiting["steps"][0]["result_url"] is None
+    assert service.client.get(first + "/steps/0/result").status_code == 410
+    assert service.client.get(first + "/steps/1/result").status_code == 409  # notify has no file
     assert file_record(files[0]["output_file"])["cleanup_at"] is None
     assert service.client.get(waiting["result_url"]).raise_for_status().json() == [{"sku": "SKU-A", "code": "0017"}]
     stop(dispatcher)
@@ -135,7 +138,8 @@ def test_backoff_exhaustion_and_retention(receiver, timed, monkeypatch, delays):
         clock(timed, at)
     done = wait_delivery(timed, url, "EXHAUSTED", budget)
     assert done["state"] == "COMPLETED" and done["error"] is None and done["finished_at"] == published["finished_at"]
-    assert done["steps"][:-1] == published["steps"][:-1] and done["steps"][-1]["state"] == "FAILED"
+    assert done["steps"][:-1] == [{**s, "result_url": None} for s in published["steps"][:-1]]
+    assert done["steps"][-1]["state"] == "FAILED"
     assert done["delivery"]["next_attempt_at"] is None and done["delivery"]["error"] == "HTTP 503"
     assert len(receiver.received) == len(history(done["delivery"]["event_id"])) == budget
     assert done["result_expires_at"] == timestamp(at + 30)
@@ -205,7 +209,8 @@ def test_upgrade_one_send_events(receiver, timed):
     for state, status in upgraded.items():
         event_id = status["delivery"]["event_id"]
         assert event_id == published[state]["delivery"]["event_id"] and status["delivery"]["max_attempts"] == 1
-        assert status["finished_at"] == published[state]["finished_at"] and status["steps"][:-1] == published[state]["steps"][:-1]
+        assert status["finished_at"] == published[state]["finished_at"]
+        assert status["steps"][:-1] == [{**s, "result_url": None} for s in published[state]["steps"][:-1]]
         if state == "PENDING":
             assert history(event_id) == [] and status["delivery"]["next_attempt_at"] == timestamp(12)
         else:

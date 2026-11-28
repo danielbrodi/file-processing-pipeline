@@ -198,6 +198,7 @@ def test_api_key_required(service, headers):
         assert denied.headers["WWW-Authenticate"] == "Bearer"
         assert client.get("/jobs/unknown").status_code == 401
         assert client.get("/jobs/unknown/result").status_code == 401
+        assert client.get("/jobs/unknown/steps/0/result").status_code == 401
     assert_queue_empty(service)
 
 
@@ -235,7 +236,8 @@ def test_rejected_uploads(service):
 
 def step_status(definition, state, attempts, error=None):
     return {**definition, "state": state, "attempts": attempts, "error": error,
-            "started_at": ANY, "finished_at": ANY, "duration_ms": ANY, "progress_percent": ANY}
+            "started_at": ANY, "finished_at": ANY, "duration_ms": ANY, "progress_percent": ANY,
+            "result_url": ANY if state == "COMPLETED" else None}
 
 
 def stored_steps(data, job_id):

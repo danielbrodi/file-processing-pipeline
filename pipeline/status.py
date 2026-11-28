@@ -25,6 +25,7 @@ def job_status(job):
     steps = [
         {**simplejson.loads(row["definition"], use_decimal=True),
          "state": row["state"], "attempts": row["attempts"], "error": row["error"],
+         "failure_code": row["failure_code"],
          "progress_percent": row["progress_percent"],
          "result_url": (f"/jobs/{job['id']}/steps/{row['position']}/result"
                         if retention.step_available(job, row, at) else None),

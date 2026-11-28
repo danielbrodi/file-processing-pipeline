@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import simplejson
 
-from pipeline import retention
+from pipeline import deadlines, retention
 from pipeline.events import log_event
 
 DATA = Path(os.environ.get("PIPELINE_DATA", "/data"))
@@ -24,11 +24,12 @@ class ClaimedStep(NamedTuple):
     attempt: int
     input_format: str
     params: dict
+    deadline: deadlines.Deadline
 
 
 @contextmanager
-def database():
-    with closing(sqlite3.connect(DATA / "jobs.sqlite3", timeout=10)) as db:
+def database(*, timeout=10):
+    with closing(sqlite3.connect(DATA / "jobs.sqlite3", timeout=timeout)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
         with db:
@@ -81,6 +82,10 @@ def initialize():
         if "failure_code" not in columns:
             db.execute("ALTER TABLE steps ADD COLUMN failure_code TEXT")
             db.execute("ALTER TABLE steps ADD COLUMN attempt_base INTEGER NOT NULL DEFAULT 0")
+        if "timeout_seconds" not in columns:
+            for column in ("timeout_seconds INTEGER", "deadline_at REAL", "deadline_boot TEXT",
+                           "deadline_elapsed REAL", "expired_at_takeover INTEGER"):
+                db.execute(f"ALTER TABLE steps ADD COLUMN {column}")
         if needs_job_times:
             db.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT")
             db.execute("ALTER TABLE jobs ADD COLUMN finished_at TEXT")
@@ -264,7 +269,8 @@ def fail(db, job_id, position, attempt, error, failure_code=None):
     retention.schedule_job(db, job_id)
 
 
-def start_step(db, job_id, position, started_at):
+def start_step(db, job_id, position, start, timeout_seconds):
+    deadline = deadlines.Deadline.from_claim(start, timeout_seconds)
     step = db.execute("SELECT * FROM steps WHERE job_id = ? AND position = ?", (job_id, position)).fetchone()
     if step["input_file"] is not None:
         source = step["input_file"], step["input_format"]
@@ -276,27 +282,53 @@ def start_step(db, job_id, position, started_at):
         """, (job_id, position - 1)).fetchone()
     row = db.execute("""
         UPDATE steps SET state = 'RUNNING', attempts = attempts + 1, started_at = ?,
-            input_file = ?, input_format = ?, progress_percent = NULL WHERE job_id = ? AND position = ? RETURNING attempts
-    """, (started_at, *source, job_id, position)).fetchone()
+            input_file = ?, input_format = ?, progress_percent = NULL,
+            timeout_seconds = ?, deadline_at = ?, deadline_boot = ?, deadline_elapsed = ?, expired_at_takeover = NULL
+        WHERE job_id = ? AND position = ? RETURNING attempts
+    """, (start.timestamp(), *source, deadline.seconds, deadline.utc, deadlines.boot_id(), deadline.elapsed,
+          job_id, position)).fetchone()
     definition = simplejson.loads(step["definition"], use_decimal=True)
-    claim = ClaimedStep(job_id, source[0], position, definition["step"], row["attempts"], source[1], definition["params"])
+    claim = ClaimedStep(job_id, source[0], position, definition["step"], row["attempts"], source[1],
+                        definition["params"], deadline)
     if claim.name != "validate":
         path, fmt = retention.attempt_output(claim)
         retention.record(db, job_id, path, fmt)
     return claim
 
 
-def interrupted_steps():
-    """Snapshot after taking the supervisor lock, before starting any children."""
+def interrupted_steps(takeover):
+    """Freeze the verdict before waiting for slots, including across a second restart."""
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""UPDATE steps SET expired_at_takeover = CASE
+            WHEN deadline_boot = ? THEN deadline_elapsed <= ?
+            WHEN deadline_at IS NOT NULL THEN deadline_at <= ? ELSE 0 END
+            WHERE job_id IN (SELECT id FROM jobs WHERE state='PROCESSING')
+            AND state='RUNNING' AND expired_at_takeover IS NULL""",
+                   (deadlines.boot_id(), takeover.elapsed, takeover.utc))
         return db.execute("""
-            SELECT j.id, s.position, s.attempts FROM jobs j JOIN steps s ON s.job_id = j.id
-            WHERE j.state = 'PROCESSING' AND s.state = 'RUNNING' ORDER BY j.created_at, j.rowid
+            SELECT j.id, s.position, s.attempts, s.expired_at_takeover FROM jobs j
+            JOIN steps s ON s.job_id = j.id WHERE j.state = 'PROCESSING' AND s.state = 'RUNNING'
+            ORDER BY s.expired_at_takeover DESC, j.created_at, j.rowid
         """).fetchall()
 
 
-def recover(job_id, position, attempt, max_attempts):
-    with database() as db:
+def expire(job_id, position, attempt):
+    with database(timeout=0) as db:
+        db.execute("BEGIN IMMEDIATE")
+        active = db.execute(f"""SELECT json_extract(definition,'$.step') AS name, timeout_seconds, deadline_at
+                                FROM steps WHERE {ACTIVE_STEP}""", (job_id, position, attempt)).fetchone()
+        if active is None:
+            return
+        name, seconds, deadline = active
+        reason = f"Step {position} ({name}) exceeded its {seconds}-second timeout"
+        fail(db, job_id, position, attempt, reason, "TIMEOUT")
+    log_event("step_failed", job_id, position=position, step=name, attempt=attempt, cause="TIMEOUT",
+              timeout_seconds=seconds, deadline_at=datetime.fromtimestamp(deadline, UTC).isoformat())
+
+
+def recover(job_id, position, attempt, max_attempts, timeout_seconds=600):
+    with database(timeout=0) as db:
         db.execute("BEGIN IMMEDIATE")
         active = db.execute(f"SELECT definition, attempt_base FROM steps WHERE {ACTIVE_STEP}",
                             (job_id, position, attempt)).fetchone()
@@ -304,7 +336,7 @@ def recover(job_id, position, attempt, max_attempts):
             return None
         count = attempt - active["attempt_base"]
         if count < max_attempts:
-            return start_step(db, job_id, position, datetime.now(UTC).isoformat())
+            return start_step(db, job_id, position, deadlines.now(), timeout_seconds)
         name = simplejson.loads(active["definition"], use_decimal=True)["step"]
         operation = {"validate": "Validation", "transform": "Transform", "convert": "Conversion",
                      "compress": "Compression", "decompress": "Extraction"}[name]
@@ -315,30 +347,32 @@ def recover(job_id, position, attempt, max_attempts):
     return None
 
 
-def claim():
+def claim(timeout_seconds=600):
     """Claim only queued work. A different job may have a healthy RUNNING child."""
-    with database() as db:
+    with database(timeout=0) as db:
         db.execute("BEGIN IMMEDIATE")
         job = db.execute("""
             SELECT id, started_at FROM jobs WHERE state = 'PENDING' ORDER BY created_at, rowid LIMIT 1
         """).fetchone()
         claimed = None
         if job is not None:
-            started = datetime.now(UTC).isoformat()
+            start = deadlines.now()
             pending = db.execute("""SELECT position, attempt_base FROM steps WHERE job_id = ? AND state = 'PENDING'
                                     ORDER BY position LIMIT 1""", (job["id"],)).fetchone()
-            job_start = job["started_at"] if pending["attempt_base"] else started
+            job_start = job["started_at"] if pending["attempt_base"] else start.timestamp()
             db.execute("UPDATE jobs SET state = 'PROCESSING', started_at = ? WHERE id = ?", (job_start, job["id"]))
-            claimed = start_step(db, job["id"], pending["position"], started)
+            claimed = start_step(db, job["id"], pending["position"], start, timeout_seconds)
 
     return claimed
 
 
 def complete_step(step, output_file, output_format, webhook_attempts, validated_bytes=None, output_bytes=None):
-    with database() as db:
+    with database(timeout=0) as db:
         db.execute("BEGIN IMMEDIATE")
-        publication_time = retention.now()
-        handoff_at = datetime.fromtimestamp(publication_time, UTC).isoformat()
+        step.deadline.check()
+        start = deadlines.now()
+        publication_time = start.utc
+        handoff_at = start.timestamp()
         changed = db.execute(f"""
             UPDATE steps SET state = 'COMPLETED', output_file = ?, output_format = ?, finished_at = ?,
                 validated_type = ?, validated_bytes = ?, progress_percent = 100
@@ -353,7 +387,9 @@ def complete_step(step, output_file, output_format, webhook_attempts, validated_
         successor = db.execute("SELECT json_extract(definition,'$.step') FROM steps WHERE job_id = ? AND position = ?",
                                (step.job_id, next_position)).fetchone()
         if successor and successor[0] != "notify":
-            return start_step(db, step.job_id, next_position, handoff_at)
+            claimed = start_step(db, step.job_id, next_position, start, step.deadline.seconds)
+            step.deadline.check()
+            return claimed
         lifetime = retention.lifetime()
         if successor:
             db.execute("""INSERT INTO deliveries(job_id,position,event_id,retention_seconds,max_attempts,next_attempt_at)
@@ -364,3 +400,4 @@ def complete_step(step, output_file, output_format, webhook_attempts, validated_
                    (output_file, output_format, handoff_at, publication_time + lifetime,
                     retention.intermediate_deadline(handoff_at), step.job_id))
         retention.schedule_job(db, step.job_id)
+        step.deadline.check()

@@ -11,7 +11,7 @@ from pipeline.config import positive_setting
 MEDIA_TYPES = {"csv": "text/csv", "json": "application/json", "zip": "application/zip",
                "csv.gz": "application/gzip", "json.gz": "application/gzip"}
 DAY = 24 * 60 * 60
-RESUMABLE_FAILURES = ("ENOSPC", "INTERRUPTED")
+RESUMABLE_FAILURES = ("ENOSPC", "INTERRUPTED", "TIMEOUT")
 
 
 def now():
@@ -107,7 +107,7 @@ def schedule(db, file_id, at):
         LEFT JOIN deliveries d ON d.job_id = j.id
         LEFT JOIN steps s ON s.job_id = j.id AND (
             (s.output_file = f.path AND s.state = 'COMPLETED') OR
-            (s.input_file = f.path AND s.state = 'FAILED' AND s.failure_code IN (?,?)))
+            (s.input_file = f.path AND s.state = 'FAILED' AND s.failure_code IN (?,?,?)))
         WHERE u.file_id = ?
     """, (*RESUMABLE_FAILURES, file_id)).fetchone()
     due = max((value for value in (uses["final_deadline"], uses["step_deadline"]) if value is not None), default=at)

@@ -145,7 +145,7 @@ def test_disk_full_during_conversion(service, monkeypatch):
     monkeypatch.setattr(worker, "write_records", fail_during_write)
     monkeypatch.setattr(worker.store, "fail", fail_after_cleanup)
     # Stop the real worker when it polls an empty queue after handling the job.
-    with patch.object(worker.time, "sleep", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+    with patch.object(worker.supervisor.time, "sleep", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
         worker.run()
 
     assert not partial.exists()
@@ -237,7 +237,7 @@ def test_rejected_uploads(service):
 def step_status(definition, state, attempts, error=None):
     return {**definition, "state": state, "attempts": attempts, "error": error,
             "started_at": ANY, "finished_at": ANY, "duration_ms": ANY, "progress_percent": ANY,
-            "result_url": ANY if state == "COMPLETED" else None}
+            "result_url": ANY if state == "COMPLETED" else None, "failure_code": ANY if state == "FAILED" else None}
 
 
 def stored_steps(data, job_id):
@@ -300,7 +300,7 @@ def test_chain_recovers_at_conversion_boundary(service, point):
 
 
 def test_retry_uses_input_saved_by_first_claim(tmp_path, monkeypatch):
-    from pipeline import store
+    from pipeline import deadlines, store
 
     monkeypatch.setattr(store, "DATA", tmp_path)
     store.initialize()
@@ -312,7 +312,8 @@ def test_retry_uses_input_saved_by_first_claim(tmp_path, monkeypatch):
             UPDATE steps SET state = 'COMPLETED', output_file = 'validated.csv', output_format = 'csv'
             WHERE job_id = 'job' AND position = 0
         """)
-        conversion = store.start_step(db, "job", 1, first_start)
+        start = deadlines.Instant(datetime.fromisoformat(first_start).timestamp(), deadlines.elapsed())
+        conversion = store.start_step(db, "job", 1, start, 600)
     assert (conversion.input_file, conversion.attempt) == ("validated.csv", 1)
     assert stored_steps(tmp_path, "job")[1]["input_file"] == "validated.csv"
 
@@ -539,7 +540,8 @@ def test_upgrade_recovers_running_conversion_from_ordered_steps(service, monkeyp
                 db.execute(f"ALTER TABLE steps DROP COLUMN {column}")
         db.execute("ALTER TABLE jobs DROP COLUMN started_at")
         db.execute("ALTER TABLE jobs DROP COLUMN finished_at")
-        for column in ("input_format", "output_format", "progress_percent"):
+        for column in ("input_format", "output_format", "progress_percent", "timeout_seconds", "deadline_at",
+                       "deadline_boot", "deadline_elapsed", "expired_at_takeover"):
             db.execute(f"ALTER TABLE steps DROP COLUMN {column}")
         db.execute("ALTER TABLE jobs DROP COLUMN input_format")
         db.execute("ALTER TABLE jobs DROP COLUMN result_format")
@@ -556,6 +558,7 @@ def test_upgrade_recovers_running_conversion_from_ordered_steps(service, monkeyp
     service.start_api()  # Initializes the same volume a second time.
     assert stored_steps(service.data, job_id) == migrated
     validation, conversion = migrated
+    assert all(s["deadline_at"] is None and s["timeout_seconds"] is None for s in migrated)
     assert (validation["input_file"], validation["output_file"], conversion["input_file"]) == (path, path, path)
     assert (validation["validated_type"], validation["validated_bytes"]) == ("csv", len(CSV_A))
     assert conversion["output_file"] is None

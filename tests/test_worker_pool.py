@@ -12,8 +12,8 @@ from tests.test_jobs import CONVERT, CSV_A, CSV_B, stored_steps, submit
 from tests.test_transforms import submit as submit_file
 
 
-def barrier(service, url, attempt=1):
-    marker = service.data / f"pause-{url.split('/')[-1]}-0-{attempt}"
+def barrier(service, url, attempt=1, position=0):
+    marker = service.data / f"pause-{url.split('/')[-1]}-{position}-{attempt}"
     marker.touch()
     return marker.with_suffix(".pid")
 
@@ -41,9 +41,12 @@ def test_pool_serves_bob_while_alice_is_paused(service, api_keys):
         until(lambda: bob.get(b).json()["state"] == "COMPLETED")
         assert bob.get(b + "/result").json() == [{"sku": "SKU-B", "code": "0042"}]
         service.wait_state(third, "COMPLETED")
-        assert alice.get(a + "/result").status_code == 409 and alice.get(a).json()["step"]["attempts"] == 1
+        alice_state = alice.get(a).json()
+        assert alice.get(a + "/result").status_code == 409 and alice_state["step"]["attempts"] == 1
         os.kill(pa, signal.SIGCONT)
         assert service.wait_state(a, "COMPLETED")["step"]["attempts"] == 1
+        print(f"Two slots: Alice {alice_state['state']}, Bob {bob.get(b).json()['state']}; third job initially "
+              f"{queued['state']} with {queued['step']['attempts']} attempts, then completed.")
 
 
 def test_child_crash_recovers_only_its_job(receiver, service):

@@ -22,9 +22,11 @@ With chunked multipart uploads and no `Content-Length`, the exact-limit CSV retu
 
 ## 2. Step Failure Strategy
 
-**Approach chosen:** Check CSV headers at upload and use the same rules when forming a header from JSON keys. Invalid data fails the step processing it. Store its error, fail the job, and skip later pending steps in one transaction. Owners can requeue a file step after a recorded disk-full error or exhaustion of its interruption retries. Each round has the configured attempt limit (default 2). Lifetime attempts keep output filenames unique across rounds.
+**Approach chosen:** Check CSV headers at upload and use the same rules when forming a header from JSON keys. Invalid data fails the step processing it. Store its error, fail the job, and skip later pending steps in one transaction. Owners can requeue a file step after a timeout, a recorded disk-full error, or exhaustion of its interruption retries. Each round has the configured attempt limit (default 2). Lifetime attempts keep output filenames unique across rounds.
 
 **Why:** Validation leaves the input bytes intact. Steps that write files use a distinct path for each attempt. One supervisor holds the volume lock and tracks each live attempt. Only the child executing a failed attempt needs replacement. Children inherit the lock and receive a Linux parent-death signal, so a standby can recover committed claims once all previous writers have exited.
+
+**Attempt deadlines:** Save the time limit on claim. A file child blocked or stopped inside a parser cannot enforce its own deadline. The supervisor can signal it even while SQLite is busy. It checks elapsed time under the writer lock when adjudicating publication and rolls back late handoffs or webhook inserts. A terminal timeout can be resumed from the saved input. [Timeout and race tests](tests/test_step_timeout.py)
 
 **Partial progress:** A step's first claim saves the path and format of the upload or the previous step's committed output. A retry reopens that saved input. If the worker dies after syncing the final file but before publication commits, the owner still gets `409`. The replacement can publish a fresh attempt without repeating earlier steps. [Crash tests](tests/test_jobs.py)
 

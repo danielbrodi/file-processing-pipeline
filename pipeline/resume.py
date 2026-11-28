@@ -54,7 +54,9 @@ def resume_job(job_id: str, owner: Owner):
             log_event("resume_checkpoint_unavailable", job_id, step_index=current["position"])
             raise HTTPException(500, "Checkpoint storage error")
         db.execute("""UPDATE steps SET state = 'PENDING', attempt_base = attempts, failure_code = NULL,
-                   error = NULL, progress_percent = NULL, started_at = NULL, finished_at = NULL
+                   error = NULL, progress_percent = NULL, started_at = NULL, finished_at = NULL,
+                   timeout_seconds = NULL, deadline_at = NULL, deadline_boot = NULL, deadline_elapsed = NULL,
+                   expired_at_takeover = NULL
                    WHERE job_id = ? AND position >= ? AND state IN ('FAILED','SKIPPED')""",
                    (job_id, current["position"]))
         db.execute("UPDATE jobs SET state = 'PENDING', finished_at = NULL, intermediate_expires = NULL WHERE id = ?",

@@ -328,7 +328,7 @@ def test_unreadable_inventory_does_not_block_queue(service, monkeypatch):
         raise PermissionError("cannot list historical directory")
 
     monkeypatch.setattr(cleanup, "legacy_entries", unreadable)
-    with patch.object(worker.time, "sleep", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+    with patch.object(worker.supervisor.time, "sleep", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
         worker.run()
     assert service.client.get(url + "/result").raise_for_status().json()[0]["code"] == "0017"
     with store.database() as db:

@@ -19,6 +19,8 @@ File jobs move from `PENDING` to `PROCESSING`, then to `COMPLETED`, `FAILED` or 
 
 Dates are UTC. Job duration runs from its first start to finish (or the current time while running). Step timings describe its latest attempt. Unknown values are null. Progress measures input bytes for records and gzip, and expanded member bytes written for ZIP. Updates are at most once per second and can include parser read-ahead. During processing the percentage is at most 99. Success sets it to 100.
 
+Each claimed file attempt has its own deadline, including a successor claimed during handoff. Queue wait is excluded. At timeout the job and step become `FAILED`. The step reports `failure_code: "TIMEOUT"` and an error such as `Step 1 (convert) exceeded its 600-second timeout`. Later steps are skipped, and earlier committed outputs remain available under the failure retention policy. Resuming the same job starts the failed step with a fresh deadline and retry budget. Other file failures may report `ENOSPC` or `INTERRUPTED`; a step without a classified failure has a null code.
+
 An invalid record fails the active step. Later steps become `SKIPPED`, and the job error identifies what went wrong. On cancellation, completed steps retain their history, the active step becomes `SKIPPED` with its last percentage, and unstarted steps have zero attempts. Publication and cancellation are serialized. The first committed outcome wins.
 
 | HTTP status | When to expect it |
@@ -35,7 +37,7 @@ An invalid record fails the active step. Later steps become `SKIPPED`, and the j
 
 ### Resume a failed job
 
-After a disk-full file error or exhaustion of automatic worker-interruption retries, check `can_resume` and the UTC `resume_expires_at`. Once the underlying problem is resolved, use the same owner's key before that deadline. For example, in the POSIX quickstart's shell:
+After a file attempt times out, runs out of disk space, or exhausts its interruption retries, check `can_resume` and the UTC `resume_expires_at`. Once the underlying problem is resolved, use the same owner's key before that deadline. For example, in the POSIX quickstart's shell:
 
 ```sh
 curl -fsS -X POST -H "Authorization: Bearer $API_KEY" "$api$status_url/resume"
@@ -97,6 +99,7 @@ Set these in the Compose environment before starting the service. Run `docker co
 | `PIPELINE_API_KEYS` | Required | JSON object mapping stable owner IDs to distinct private bearer keys. Add an entry to provision a new client and share that key privately with its owner. Preserve the ID when rotating a key to retain access to existing jobs. |
 | `PIPELINE_PORT` | `8000` | Host port bound on loopback. Use this port in the example URLs if changed. |
 | `PIPELINE_FILE_WORKERS` | `2` | Positive number of concurrently executing file jobs per volume. Set to 1 for serial execution. |
+| `PIPELINE_STEP_TIMEOUT_SECONDS` | `600` | Positive integer seconds per claimed file attempt. Must fit a UTC deadline. Applies to file steps; webhook delivery has separate limits. |
 | `PIPELINE_MAX_STEP_ATTEMPTS` | `2` | File worker interruption budget per step and per resume round, including the first attempt. |
 | `PIPELINE_MAX_EXPANDED_BYTES` | `100000000` | Maximum bytes extracted from a ZIP member. |
 | `PIPELINE_WEBHOOK_ENDPOINTS` | Empty list | JSON array of complete HTTP or HTTPS URLs approved by the operator. Use canonical spelling and exact path and query. Credentials and fragments are invalid. |

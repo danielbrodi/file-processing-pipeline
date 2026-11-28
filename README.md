@@ -2,7 +2,7 @@
 
 Upload a CSV, JSON or ZIP file of up to 100 MB with the steps you want to run. The API returns a job ID as soon as the file and instructions are saved. Use that ID to follow progress, download a step's output or collect the final result. For example, a contacts pipeline can select two columns, convert them to JSON, gzip the file and notify another service when the download is ready.
 
-**Stack** · Python 3.13, FastAPI, SQLite and a shared Docker volume. A file supervisor runs up to two jobs concurrently on one host. Steps within each job run in order. Set `PIPELINE_FILE_WORKERS=1` for serial processing. A separate process delivers webhooks.
+**Stack** · Python 3.13, FastAPI, SQLite and a shared Docker volume. A file supervisor runs jobs concurrently on one host. Steps within each job run in order. A separate process delivers webhooks.
 
 ## Try it with a CSV
 
@@ -100,6 +100,17 @@ File worker:  validate  -->  transform  -->  convert  -->  compress
 
 The input columns are `name,city,email,country`. The transform selects `name,email`, the first and third columns. [Follow the commands and inspect each output](docs/contacts-demo.md).
 
+## Configure file workers
+
+These optional lines in the checkout's `.env` show the defaults. Set the worker count to `1` for serial processing. The timeout starts when a file attempt is claimed, including a handoff to the next step. Time spent queued is excluded.
+
+```dotenv
+PIPELINE_FILE_WORKERS=2
+PIPELINE_STEP_TIMEOUT_SECONDS=600
+```
+
+Keep your existing API key, project name and other environment settings. From the same shell, run `docker compose up -d worker` to apply changes to the already-built worker. [API and configuration](docs/api-reference.md#configuration)
+
 ## Run the tests
 
 ```sh
@@ -110,6 +121,13 @@ The suite starts its own API and workers in temporary directories. To see checkp
 
 ```sh
 docker compose run --rm --build tests python -m pytest -q -s tests/test_resume.py::test_resume_after_disk_full_replays_checkpoint_and_notifies_once
+```
+
+To see concurrent jobs and timeout recovery, run these from the checkout root with Linux containers. The first shows Bob finishing while Alice is paused. The second advances a test clock against a stopped file process, then resumes the failed job and downloads its result. Both commands use isolated data and print the observed transitions.
+
+```sh
+docker compose -p pipeline-interview run --rm --build tests python -m pytest -q -s tests/test_worker_pool.py::test_pool_serves_bob_while_alice_is_paused
+docker compose -p pipeline-interview run --rm --build tests python -m pytest -q -s tests/test_step_timeout.py::test_timeout_then_resume_from_checkpoint
 ```
 
 Stop the quickstart services with `docker compose down`. The data volume persists across restarts.

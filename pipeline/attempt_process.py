@@ -24,6 +24,7 @@ class Child:
     step: ClaimedStep
     pid: int
     reader: int
+    kill_sent: bool = False
 
 
 def launch(step, execute, expanded_limit):

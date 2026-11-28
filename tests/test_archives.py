@@ -135,7 +135,7 @@ def test_expansion_limit_and_cleanup_order(service, monkeypatch):
 
     monkeypatch.setattr(archives, "extract_zip", observe_partial)
     monkeypatch.setattr(worker.store, "fail", fail_after_cleanup)
-    with patch.object(worker.time, "sleep", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+    with patch.object(worker.supervisor.time, "sleep", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
         worker.run()
     assert download(service, exact, "csv").content == contents
     status = service.wait_state(over, "FAILED")

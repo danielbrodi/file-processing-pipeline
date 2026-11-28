@@ -60,7 +60,7 @@ def collect(file_id, relative):
     match = INPUT.fullmatch(relative)
     guard = retention.upload_guard(store.DATA, match[1], exclusive=True) if match else nullcontext()
     with guard:
-        with store.database() as db:
+        with store.database(timeout=0) as db:
             db.execute("BEGIN IMMEDIATE")
             at = retention.now()
             row = db.execute("SELECT expires_at,bytes FROM files WHERE id = ? AND path = ? AND cleanup_at <= ?",
@@ -75,10 +75,10 @@ def collect(file_id, relative):
         if row["bytes"] is None:
             size = retention.file_size(store.DATA, relative)
             if size is not None:
-                with store.database() as db:
+                with store.database(timeout=0) as db:
                     db.execute("UPDATE files SET bytes = ? WHERE id = ?", (size, file_id))
         unlink_file(path)
-        with store.database() as db:
+        with store.database(timeout=0) as db:
             db.execute("UPDATE files SET state = 'DELETED', cleanup_at = NULL WHERE id = ?", (file_id,))
 
 
@@ -88,28 +88,33 @@ class Maintenance:
             scanned = db.execute("SELECT scanned FROM retention_setup").fetchone()[0]
         self.entries = None if scanned else legacy_entries(store.DATA)
         self.scan_after = 0
+        self.pending_entries = None
 
     def discover(self):
         if self.entries is None or time.monotonic() < self.scan_after:
             return
         try:
-            entries = list(islice(self.entries, BATCH))
+            if self.pending_entries is None:
+                self.pending_entries = list(islice(self.entries, BATCH))
+            entries = self.pending_entries
         except OSError as exc:
             log_event("inventory_deferred", None, error=str(exc))
             self.entries = legacy_entries(store.DATA)
             self.scan_after = time.monotonic() + 60
             return
-        with store.database() as db:
+        with store.database(timeout=0) as db:
             for path in entries:
                 if path:
                     retention.reserve(db, path)
             if len(entries) < BATCH:
                 db.execute("UPDATE retention_setup SET scanned = 1")
-                self.entries = None
+        if len(entries) < BATCH:
+            self.entries = None
+        self.pending_entries = None
 
     def batch(self, live_jobs=()):
         self.discover()
-        with store.database() as db:
+        with store.database(timeout=0) as db:
             due = db.execute("""
                 SELECT f.id,f.path FROM files f WHERE f.cleanup_at <= ? AND NOT EXISTS (
                     SELECT 1 FROM job_files u WHERE u.file_id = f.id
@@ -122,6 +127,6 @@ class Maintenance:
             except (OSError, ValueError) as exc:
                 if not isinstance(exc, BlockingIOError):
                     log_event("cleanup_deferred", None, file_id=row["id"], error=str(exc))
-                with store.database() as db:
+                with store.database(timeout=0) as db:
                     db.execute("UPDATE files SET cleanup_at = ? WHERE id = ? AND path = ? AND cleanup_at IS NOT NULL",
                                (retention.now() + 2, row["id"], row["path"]))

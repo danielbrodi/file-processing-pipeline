@@ -36,6 +36,8 @@ A benchmark of the worker pool at `389551f` submitted six simultaneous CSV-to-JS
 
 **Worker count.** `PIPELINE_FILE_WORKERS` sets how many jobs can run file steps at once on the host. It accepts a positive integer and defaults to 2. One slot processes jobs serially. More slots let additional jobs make progress while earlier ones are still running. Each active file process uses memory and shares the host's CPU and disk bandwidth. Peak disk usage can also rise when several jobs write intermediate files at the same time.
 
+Within a file step, one child processes records in input order, leaving other slots available for independent jobs. In a separate single-file benchmark, the sequential contacts transform finished sooner than either parallel batching option. [100 MB record-batching comparison](../DECISIONS.md#1-large-file-handling)
+
 **Queue order.** Time spent uploading gives a job no head start. Once the complete file is saved, the API sets `created_at` as it enqueues the job in SQLite. The job becomes eligible for processing when that transaction commits. A free slot takes the oldest pending job by `created_at`, breaking ties by `rowid`. A large file already in the queue keeps its place as smaller files arrive. A short job can therefore wait behind longer jobs when all slots are busy. [Upload acceptance](../pipeline/api.py) · [Job selection](../pipeline/store.py)
 
 ### File-attempt deadlines

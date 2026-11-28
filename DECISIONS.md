@@ -18,6 +18,16 @@
 
 With chunked multipart uploads and no `Content-Length`, the exact-limit CSV returned `202`. A 100,000,001-byte file returned `413` and left the job queue empty. [CSV limit and memory tests](tests/test_jobs.py) · [JSON measurement](tests/test_transforms.py) · [ZIP measurement](tests/test_archives.py)
 
+**Processing records within one file.** We kept the transform sequential after comparing three ways to select `name,email` from a 100,000,000-byte CSV with 2,324,392 four-field contact records. The current implementation reads, projects and writes one logical record at a time. The alternatives used the same reader and writer, sent batches of 4,096 complete records to two threads or two processes, and collected up to four outstanding batches in input order. [Record reader and writer](pipeline/conversion.py) · [Field selection](pipeline/steps.py)
+
+| Transform implementation | Median time |
+| --- | ---: |
+| Sequential | 9.55 s |
+| Two threads | 10.82 s |
+| Two processes | 11.88 s |
+
+Each implementation ran three times in rotating order on Linux with eight logical CPUs and CPython 3.13.18 (GIL enabled). Timing covered CSV reading through output sync, excluding upload and job tracking. All nine outputs matched the SHA-256 of the expected CSV, including record order. Batching took longer for this field selection. A more CPU-intensive transform would warrant its own measurement.
+
 ---
 
 ## 2. Step Failure Strategy
